@@ -1,0 +1,646 @@
+// Package daemon is the worker side: a gRPC server on mutual TLS that
+// accepts snapshots into its store, runs allowlisted jobs through the
+// worker's workgate, streams their logs and serves their outputs.
+package daemon
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/darchambault/workfarm/internal/fsutil"
+	"github.com/darchambault/workfarm/internal/identity"
+	"github.com/darchambault/workfarm/internal/jobs"
+	"github.com/darchambault/workfarm/internal/project"
+	"github.com/darchambault/workfarm/internal/store"
+	"github.com/darchambault/workfarm/internal/transport"
+	"github.com/darchambault/workfarm/internal/trust"
+	"github.com/darchambault/workfarm/internal/version"
+	"github.com/darchambault/workfarm/internal/wfpb"
+	"github.com/darchambault/workfarm/internal/workcopy"
+)
+
+// DefaultPort is the daemon's TCP port.
+const DefaultPort = 47820
+
+// Config is what a daemon needs to start.
+type Config struct {
+	Home     string // the daemon folder (home.Daemon)
+	RootHome string // the data root, passed to `workfarm exec`
+	Listen   string // host:port
+	Workgate string // path to workgate; empty = look it up on PATH
+	Exe      string // path to the workfarm binary, for `workfarm exec`
+	Log      *log.Logger
+}
+
+// Daemon is a running worker.
+type Daemon struct {
+	cfg      Config
+	id       *identity.Identity
+	trust    trust.Daemon
+	blobs    store.Store
+	hostName string
+
+	mu      sync.Mutex
+	running map[string]bool // job id -> its workgate process is alive
+}
+
+// New loads (or creates) the daemon's identity and folders.
+func New(cfg Config) (*Daemon, error) {
+	if cfg.Log == nil {
+		cfg.Log = log.New(os.Stderr, "", log.LstdFlags)
+	}
+	host, _ := os.Hostname()
+	id, err := identity.LoadOrCreate(cfg.Home, "daemon", "workfarm daemon "+host)
+	if err != nil {
+		return nil, err
+	}
+	d := &Daemon{
+		cfg:      cfg,
+		id:       id,
+		trust:    trust.Daemon{Dir: cfg.Home},
+		blobs:    store.Store{Dir: filepath.Join(cfg.Home, "store")},
+		hostName: host,
+		running:  map[string]bool{},
+	}
+	d.blobs.CleanTemp()
+	d.recover()
+	return d, nil
+}
+
+// ID is the daemon's certificate fingerprint.
+func (d *Daemon) ID() string { return d.id.Fingerprint }
+
+func (d *Daemon) jobsDir() string { return filepath.Join(d.cfg.Home, "jobs") }
+
+func (d *Daemon) jobDir(id string) jobs.Dir { return jobs.Dir(filepath.Join(d.jobsDir(), id)) }
+
+// recover marks jobs that were queued or running when the daemon stopped as
+// lost. Their workgate process died with the daemon (Job Object).
+func (d *Daemon) recover() {
+	entries, _ := os.ReadDir(d.jobsDir())
+	for _, e := range entries {
+		if !e.IsDir() || !jobs.ValidID(e.Name()) {
+			continue
+		}
+		dir := d.jobDir(e.Name())
+		if _, ok := dir.ReadEnd(); ok {
+			continue
+		}
+		end := jobs.End{State: wfpb.JobState_JOB_STATE_LOST, ExitCode: -1, At: time.Now().UTC(),
+			Reason: "the daemon stopped while the job was queued or running"}
+		if r, ok := dir.ReadResult(); ok {
+			// exec finished; only the daemon's own bookkeeping was missed.
+			end = endFromResult(r)
+		}
+		dir.WriteEnd(end)
+		if f, err := os.OpenFile(dir.LogPath(), os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o644); err == nil {
+			if end.State == wfpb.JobState_JOB_STATE_LOST {
+				fmt.Fprintf(f, "[workfarm] job lost: %s\n", end.Reason)
+			}
+			f.Close()
+		}
+	}
+}
+
+func endFromResult(r jobs.Result) jobs.End {
+	e := jobs.End{ExitCode: r.ExitCode, Reason: r.Reason, At: time.Now().UTC()}
+	if r.Phase == "command" {
+		e.State = wfpb.JobState_JOB_STATE_FINISHED
+	} else {
+		e.State = wfpb.JobState_JOB_STATE_FAILED
+	}
+	return e
+}
+
+// Serve listens and serves until ctx ends.
+func (d *Daemon) Serve(ctx context.Context) error {
+	lis, err := net.Listen("tcp", d.cfg.Listen)
+	if err != nil {
+		return err
+	}
+	return d.ServeListener(ctx, lis)
+}
+
+// ServeListener serves on lis until ctx ends.
+func (d *Daemon) ServeListener(ctx context.Context, lis net.Listener) error {
+	tlsCfg := transport.ServerTLS(d.id, func(fp string) bool {
+		if d.trust.IsPinned(fp) {
+			return true
+		}
+		if d.trust.WindowOpen() {
+			return true
+		}
+		d.cfg.Log.Printf("refused unknown controller %s (pairing window closed; open it with `workfarm pending --open`)", identity.Short(fp))
+		return false
+	})
+	srv := grpc.NewServer(transport.ServerOptions(tlsCfg,
+		grpc.UnaryInterceptor(d.unaryGuard),
+		grpc.StreamInterceptor(d.streamGuard),
+	)...)
+	wfpb.RegisterHandshakeServer(srv, &handshake{d: d})
+	wfpb.RegisterPairingServer(srv, &pairing{d: d})
+	wfpb.RegisterStoreServer(srv, &storeSvc{d: d})
+	wfpb.RegisterJobsServer(srv, &jobsSvc{d: d})
+	d.cfg.Log.Printf("workfarm daemon %s listening on %s, id %s", version.Version, lis.Addr(), identity.Short(d.id.Fingerprint))
+	go func() {
+		<-ctx.Done()
+		srv.GracefulStop()
+	}()
+	return srv.Serve(lis)
+}
+
+// pairingOnly are the methods an unpinned controller may call, and only
+// because the handshake let it through while the window was open.
+func pairingOnly(method string) bool {
+	return strings.HasPrefix(method, "/workfarm.v1.Pairing/")
+}
+
+func (d *Daemon) authorize(ctx context.Context, method string) error {
+	fp, ok := transport.PeerFingerprint(ctx)
+	if !ok {
+		return status.Error(codes.Unauthenticated, "no client certificate")
+	}
+	if pairingOnly(method) || d.trust.IsPinned(fp) {
+		return nil
+	}
+	d.cfg.Log.Printf("refused %s from unpaired controller %s at %s", method, identity.Short(fp), transport.PeerAddr(ctx))
+	return status.Error(codes.PermissionDenied, "this controller is not paired with this worker")
+}
+
+func (d *Daemon) unaryGuard(ctx context.Context, req any, info *grpc.UnaryServerInfo, h grpc.UnaryHandler) (any, error) {
+	if err := d.authorize(ctx, info.FullMethod); err != nil {
+		return nil, err
+	}
+	return h(ctx, req)
+}
+
+func (d *Daemon) streamGuard(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, h grpc.StreamHandler) error {
+	if err := d.authorize(ss.Context(), info.FullMethod); err != nil {
+		return err
+	}
+	return h(srv, ss)
+}
+
+func peerID(ctx context.Context) string {
+	fp, _ := transport.PeerFingerprint(ctx)
+	return fp
+}
+
+// ---- Handshake -------------------------------------------------------------
+
+type handshake struct {
+	wfpb.UnimplementedHandshakeServer
+	d *Daemon
+}
+
+func (h *handshake) Hello(ctx context.Context, req *wfpb.HelloRequest) (*wfpb.HelloResponse, error) {
+	return &wfpb.HelloResponse{
+		Version:     version.Version,
+		ProtocolMin: version.ProtocolMin,
+		ProtocolMax: version.ProtocolMax,
+		Protocol:    version.Negotiate(req.ProtocolMin, req.ProtocolMax),
+		DaemonId:    h.d.id.Fingerprint,
+		HostName:    h.d.hostName,
+		Os:          runtime.GOOS,
+		Arch:        runtime.GOARCH,
+	}, nil
+}
+
+// ---- Pairing ---------------------------------------------------------------
+
+type pairing struct {
+	wfpb.UnimplementedPairingServer
+	d *Daemon
+}
+
+func (p *pairing) Request(ctx context.Context, req *wfpb.PairRequest) (*wfpb.PairResponse, error) {
+	fp := peerID(ctx)
+	code := identity.PairCode(fp, p.d.id.Fingerprint)
+	resp := &wfpb.PairResponse{Code: code, DaemonId: p.d.id.Fingerprint, HostName: p.d.hostName}
+	if p.d.trust.IsPinned(fp) {
+		return resp, nil
+	}
+	name := sanitizeLine(req.HostName, 64)
+	r, err := p.d.trust.AddRequest(trust.Request{Fingerprint: fp, HostName: name, Code: code, RequestedAt: time.Now().UTC()})
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "record pairing request: %v", err)
+	}
+	if r.State == trust.Rejected {
+		return nil, status.Error(codes.PermissionDenied, "pairing was rejected on the worker")
+	}
+	p.d.cfg.Log.Printf("pairing request from %q at %s: code %s; approve on this machine with `workfarm approve %s`",
+		name, transport.PeerAddr(ctx), code, code)
+	return resp, nil
+}
+
+func (p *pairing) Status(ctx context.Context, _ *wfpb.PairStatusRequest) (*wfpb.PairStatusResponse, error) {
+	fp := peerID(ctx)
+	if p.d.trust.IsPinned(fp) {
+		return &wfpb.PairStatusResponse{State: wfpb.PairState_PAIR_STATE_APPROVED}, nil
+	}
+	if r, ok := p.d.trust.Request(fp); ok && r.State == trust.Rejected {
+		return &wfpb.PairStatusResponse{State: wfpb.PairState_PAIR_STATE_REJECTED}, nil
+	}
+	return &wfpb.PairStatusResponse{State: wfpb.PairState_PAIR_STATE_PENDING}, nil
+}
+
+// sanitizeLine keeps a peer-supplied name printable and short.
+func sanitizeLine(s string, max int) string {
+	var b strings.Builder
+	for _, c := range s {
+		if c >= 0x20 && c != 0x7f {
+			b.WriteRune(c)
+		}
+		if b.Len() >= max {
+			break
+		}
+	}
+	return b.String()
+}
+
+// ---- Store -----------------------------------------------------------------
+
+type storeSvc struct {
+	wfpb.UnimplementedStoreServer
+	d *Daemon
+}
+
+func (s *storeSvc) HaveBlobs(ctx context.Context, req *wfpb.HaveBlobsRequest) (*wfpb.HaveBlobsResponse, error) {
+	for _, h := range req.Hashes {
+		if !store.ValidHash(h) {
+			return nil, status.Errorf(codes.InvalidArgument, "invalid hash %q", h)
+		}
+	}
+	return &wfpb.HaveBlobsResponse{Missing: s.d.blobs.Missing(req.Hashes)}, nil
+}
+
+func (s *storeSvc) PutBlobs(stream wfpb.Store_PutBlobsServer) error {
+	r := s.d.blobs.NewReceiver()
+	defer r.Close()
+	for {
+		c, err := stream.Recv()
+		if err == io.EOF {
+			return stream.SendAndClose(&wfpb.PutBlobsResponse{Received: uint32(r.Stored)})
+		}
+		if err != nil {
+			return err
+		}
+		if err := r.Add(c); err != nil {
+			if errors.Is(err, store.ErrHashMismatch) {
+				// Dropped; the controller sees it still missing and resends.
+				s.d.cfg.Log.Printf("dropped corrupt blob from %s: %v", identity.Short(peerID(stream.Context())), err)
+				continue
+			}
+			return status.Errorf(codes.Internal, "store blob: %v", err)
+		}
+	}
+}
+
+func (s *storeSvc) OutputManifest(ctx context.Context, req *wfpb.OutputManifestRequest) (*wfpb.Manifest, error) {
+	dir, _, err := s.d.ownJob(ctx, req.JobId)
+	if err != nil {
+		return nil, err
+	}
+	m, err := dir.ReadOutputs()
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "read outputs: %v", err)
+	}
+	return m, nil
+}
+
+func (s *storeSvc) GetBlobs(req *wfpb.GetBlobsRequest, stream wfpb.Store_GetBlobsServer) error {
+	// Any paired controller may read any blob it can name. Blobs are named
+	// by content hash, and every peer here is a controller the worker's
+	// owner approved.
+	for _, h := range req.Hashes {
+		if !store.ValidHash(h) {
+			return status.Errorf(codes.InvalidArgument, "invalid hash %q", h)
+		}
+		if err := s.d.blobs.SendBlob(h, stream.Send); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return status.Errorf(codes.NotFound, "blob %s not in the worker store", h[:12])
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+// ---- Jobs ------------------------------------------------------------------
+
+type jobsSvc struct {
+	wfpb.UnimplementedJobsServer
+	d *Daemon
+}
+
+var slugUnsafe = regexp.MustCompile(`[^a-z0-9._-]+`)
+
+// WorkSlug names the working copy of one controller's source folder. It is
+// also the workgate resource that serializes jobs on that copy.
+func WorkSlug(controllerID, sourcePath string) string {
+	p := strings.ReplaceAll(sourcePath, "\\", "/")
+	base := strings.ToLower(p[strings.LastIndex(strings.TrimRight(p, "/"), "/")+1:])
+	base = strings.Trim(slugUnsafe.ReplaceAllString(strings.TrimRight(base, "/"), "-"), "-._")
+	if len(base) > 32 {
+		base = base[:32]
+	}
+	if base == "" {
+		base = "root"
+	}
+	sum := sha256.Sum256([]byte(strings.ToLower(controllerID) + "\x00" + strings.ToLower(p)))
+	return "wf-" + base + "-" + hex.EncodeToString(sum[:4])
+}
+
+func (j *jobsSvc) Submit(ctx context.Context, req *wfpb.SubmitRequest) (*wfpb.SubmitResponse, error) {
+	d := j.d
+	cid := peerID(ctx)
+	if len(req.Command) == 0 {
+		return nil, status.Error(codes.InvalidArgument, "no command")
+	}
+	if req.Source == nil || req.Source.Path == "" {
+		return nil, status.Error(codes.InvalidArgument, "no source folder")
+	}
+	if req.Snapshot == nil {
+		return nil, status.Error(codes.InvalidArgument, "no snapshot")
+	}
+	if err := workcopy.Validate(req.Snapshot, nil); err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "snapshot: %v", err)
+	}
+	var missing []string
+	for _, f := range req.Snapshot.Files {
+		if !d.blobs.Has(f.Hash) {
+			missing = append(missing, f.Path)
+		}
+	}
+	if len(missing) > 0 {
+		return nil, status.Errorf(codes.FailedPrecondition, "%d snapshot files are not in the worker store yet (first: %s)", len(missing), missing[0])
+	}
+
+	// The allowlist comes from the snapshot's own workfarm.toml.
+	var cfgEntry *wfpb.FileEntry
+	for _, f := range req.Snapshot.Files {
+		if f.Path == project.FileName {
+			cfgEntry = f
+		}
+	}
+	if cfgEntry == nil {
+		return nil, status.Errorf(codes.FailedPrecondition, "the snapshot has no %s, so no command is allowed", project.FileName)
+	}
+	cfgData, err := os.ReadFile(d.blobs.Path(cfgEntry.Hash))
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "read %s: %v", project.FileName, err)
+	}
+	cfg, err := project.Parse(project.FileName, cfgData)
+	if err != nil {
+		return nil, status.Errorf(codes.FailedPrecondition, "%v", err)
+	}
+	if err := workcopy.Validate(req.Snapshot, cfg); err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "snapshot: %v", err)
+	}
+	entry, ok := cfg.Match(req.Command)
+	if !ok {
+		d.cfg.Log.Printf("refused command from %s: not allowlisted: %q", identity.Short(cid), req.Command)
+		return nil, status.Errorf(codes.PermissionDenied, "command is not allowlisted in %s: add an [[allow]] entry", project.FileName)
+	}
+	pulls := append([]string{}, entry.Pull...)
+	for _, p := range req.Pulls {
+		rel, err := project.CleanRel(p)
+		if err != nil {
+			return nil, status.Errorf(codes.InvalidArgument, "pull: %v", err)
+		}
+		pulls = append(pulls, rel)
+	}
+	wg, err := d.workgatePath()
+	if err != nil {
+		return nil, status.Errorf(codes.FailedPrecondition, "%v", err)
+	}
+
+	slug := WorkSlug(cid, req.Source.Path)
+	resources := append([]string{slug}, entry.Resources...)
+	if len(resources) > 4 {
+		return nil, status.Errorf(codes.InvalidArgument, "[[allow]] %q names too many resources (workgate takes up to 4 with the working copy)", entry.Name)
+	}
+	ctrl, _ := d.trust.Controller(cid)
+	job := &jobs.Job{
+		ID:             jobs.NewID(),
+		ControllerID:   cid,
+		ControllerHost: ctrl.HostName,
+		SourcePath:     sanitizeLine(req.Source.Path, 1024),
+		Branch:         sanitizeLine(req.Source.Branch, 256),
+		Commit:         sanitizeLine(req.Source.Commit, 64),
+		Dirty:          req.Source.Dirty,
+		Command:        req.Command,
+		AllowName:      entry.Name,
+		WorkSlug:       slug,
+		WorkDir:        filepath.Join(d.cfg.Home, "work", identity.Short(cid), slug),
+		Resources:      resources,
+		Pulls:          pulls,
+		Created:        time.Now().UTC(),
+	}
+	dir := d.jobDir(job.ID)
+	if err := os.MkdirAll(string(dir), 0o755); err != nil {
+		return nil, status.Errorf(codes.Internal, "%v", err)
+	}
+	if err := fsutil.WriteAtomic(dir.ConfigPath(), cfgData, 0o644); err != nil {
+		return nil, status.Errorf(codes.Internal, "%v", err)
+	}
+	if err := dir.WriteSnapshot(req.Snapshot); err != nil {
+		return nil, status.Errorf(codes.Internal, "%v", err)
+	}
+	if err := dir.WriteJob(job); err != nil {
+		return nil, status.Errorf(codes.Internal, "%v", err)
+	}
+	if err := d.start(job, dir, wg); err != nil {
+		dir.WriteEnd(jobs.End{State: wfpb.JobState_JOB_STATE_FAILED, ExitCode: -1, Reason: err.Error(), At: time.Now().UTC()})
+		return nil, status.Errorf(codes.Internal, "start workgate: %v", err)
+	}
+	d.cfg.Log.Printf("job %s from %s: %s (%s) in %s", job.ID, ctrl.HostName, entry.Name, strings.Join(job.Command, " "), slug)
+	return &wfpb.SubmitResponse{JobId: job.ID, AllowName: entry.Name, WorkSlug: slug}, nil
+}
+
+func (d *Daemon) workgatePath() (string, error) {
+	if d.cfg.Workgate != "" {
+		return d.cfg.Workgate, nil
+	}
+	p, err := exec.LookPath("workgate")
+	if err != nil {
+		return "", fmt.Errorf("workgate is not installed on this worker (not on PATH)")
+	}
+	return p, nil
+}
+
+// start launches `workgate run <resources> --label ... -- workfarm exec`.
+// Its output, and that of exec and the command, go to the job's log.
+func (d *Daemon) start(job *jobs.Job, dir jobs.Dir, workgate string) error {
+	logf, err := os.OpenFile(dir.LogPath(), os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o644)
+	if err != nil {
+		return err
+	}
+	label := fmt.Sprintf("workfarm: %s, %s", job.ControllerHost, job.SourcePath)
+	if job.Branch != "" {
+		label += ", " + job.Branch
+	}
+	args := []string{"run", strings.Join(job.Resources, ","), "--label", label, "--",
+		d.cfg.Exe, "exec", "--home", d.cfg.RootHome, job.ID}
+	cmd := exec.Command(workgate, args...)
+	cmd.Stdout = logf
+	cmd.Stderr = logf
+	cmd.Dir = string(dir)
+	setupChild(cmd)
+	if err := cmd.Start(); err != nil {
+		logf.Close()
+		return err
+	}
+	guard, gerr := newChildGuard(cmd.Process.Pid)
+	if gerr != nil {
+		d.cfg.Log.Printf("job %s: could not tie workgate to the daemon's lifetime: %v", job.ID, gerr)
+	}
+	d.mu.Lock()
+	d.running[job.ID] = true
+	d.mu.Unlock()
+	go func() {
+		err := cmd.Wait()
+		if guard != nil {
+			guard.close()
+		}
+		code := 0
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			code = ee.ExitCode()
+		} else if err != nil {
+			code = -1
+		}
+		end := jobs.End{At: time.Now().UTC()}
+		if r, ok := dir.ReadResult(); ok {
+			end = endFromResult(r)
+		} else if _, started := dir.ReadStarted(); started {
+			end.State, end.ExitCode = wfpb.JobState_JOB_STATE_FAILED, code
+			end.Reason = fmt.Sprintf("workfarm exec ended without a result (exit %d)", code)
+		} else {
+			end.State, end.ExitCode = wfpb.JobState_JOB_STATE_FAILED, code
+			end.Reason = fmt.Sprintf("workgate exited %d before the job started", code)
+		}
+		if end.Reason != "" && end.State == wfpb.JobState_JOB_STATE_FAILED {
+			if _, ok := dir.ReadResult(); !ok {
+				fmt.Fprintf(logf, "[workfarm] %s\n", end.Reason)
+			}
+		}
+		logf.Close()
+		dir.WriteEnd(end)
+		d.mu.Lock()
+		delete(d.running, job.ID)
+		d.mu.Unlock()
+		d.cfg.Log.Printf("job %s ended: %s, exit %d", job.ID, end.State, end.ExitCode)
+	}()
+	return nil
+}
+
+// ownJob resolves a job id that belongs to the calling controller.
+func (d *Daemon) ownJob(ctx context.Context, id string) (jobs.Dir, *jobs.Job, error) {
+	if !jobs.ValidID(id) {
+		return "", nil, status.Errorf(codes.InvalidArgument, "invalid job id %q", id)
+	}
+	dir := d.jobDir(id)
+	job, err := dir.ReadJob()
+	if err != nil {
+		return "", nil, status.Errorf(codes.NotFound, "no job %s on this worker", id)
+	}
+	if !strings.EqualFold(job.ControllerID, peerID(ctx)) {
+		return "", nil, status.Errorf(codes.NotFound, "no job %s on this worker", id)
+	}
+	return dir, job, nil
+}
+
+func (d *Daemon) info(dir jobs.Dir, job *jobs.Job) *wfpb.JobInfo {
+	in := &wfpb.JobInfo{
+		Id:          job.ID,
+		State:       wfpb.JobState_JOB_STATE_QUEUED,
+		AllowName:   job.AllowName,
+		WorkSlug:    job.WorkSlug,
+		CreatedUnix: job.Created.Unix(),
+		Command:     job.Command,
+	}
+	if s, ok := dir.ReadStarted(); ok {
+		in.State = wfpb.JobState_JOB_STATE_RUNNING
+		in.StartedUnix = s.At.Unix()
+	}
+	if e, ok := dir.ReadEnd(); ok {
+		in.State, in.ExitCode, in.Reason, in.EndedUnix = e.State, int32(e.ExitCode), e.Reason, e.At.Unix()
+	}
+	return in
+}
+
+func (j *jobsSvc) Get(ctx context.Context, req *wfpb.GetJobRequest) (*wfpb.JobInfo, error) {
+	dir, job, err := j.d.ownJob(ctx, req.JobId)
+	if err != nil {
+		return nil, err
+	}
+	return j.d.info(dir, job), nil
+}
+
+// Attach replays the log from the start, then follows it until the job has
+// ended and every byte has been sent.
+func (j *jobsSvc) Attach(req *wfpb.AttachRequest, stream wfpb.Jobs_AttachServer) error {
+	dir, _, err := j.d.ownJob(stream.Context(), req.JobId)
+	if err != nil {
+		return err
+	}
+	var f *os.File
+	defer func() {
+		if f != nil {
+			f.Close()
+		}
+	}()
+	buf := make([]byte, 64<<10)
+	for {
+		if f == nil {
+			f, _ = os.Open(dir.LogPath())
+		}
+		// Check for the end before reading, so the read that follows sees
+		// everything written before the job ended.
+		end, ended := dir.ReadEnd()
+		if f != nil {
+			for {
+				n, err := f.Read(buf)
+				if n > 0 {
+					if serr := stream.Send(&wfpb.AttachEvent{Event: &wfpb.AttachEvent_Output{Output: append([]byte(nil), buf[:n]...)}}); serr != nil {
+						return serr
+					}
+				}
+				if err == io.EOF || n == 0 {
+					break
+				}
+				if err != nil {
+					return status.Errorf(codes.Internal, "read log: %v", err)
+				}
+			}
+		}
+		if ended {
+			return stream.Send(&wfpb.AttachEvent{Event: &wfpb.AttachEvent_End{End: &wfpb.JobEnd{
+				State: end.State, ExitCode: int32(end.ExitCode), Reason: end.Reason}}})
+		}
+		select {
+		case <-stream.Context().Done():
+			return stream.Context().Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}

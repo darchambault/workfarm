@@ -1,0 +1,196 @@
+// The protocol between the workfarm controller and daemon.
+//
+// Regenerate with `go generate ./internal/wfpb` (needs protoc,
+// protoc-gen-go and protoc-gen-go-grpc on PATH).
+//
+// Stability: Handshake (and, from the self-update milestone, Update) is
+// frozen: fields may be added, never removed or changed in meaning, so that
+// any old daemon can always be brought forward. Pairing is frozen for the
+// same reason. Store and Jobs are versioned by the protocol range that Hello
+// negotiates.
+syntax = "proto3";
+
+package workfarm.v1;
+
+option go_package = "github.com/darchambault/workfarm/internal/wfpb";
+
+// ---- Handshake (frozen) ----------------------------------------------------
+
+service Handshake {
+  rpc Hello(HelloRequest) returns (HelloResponse);
+}
+
+message HelloRequest {
+  string version = 1;       // controller release version
+  uint32 protocol_min = 2;
+  uint32 protocol_max = 3;
+  string host_name = 4;     // controller host name, for labels and logs
+}
+
+message HelloResponse {
+  string version = 1;       // daemon release version
+  uint32 protocol_min = 2;
+  uint32 protocol_max = 3;
+  uint32 protocol = 4;      // the version both use; 0 = no overlap
+  string daemon_id = 5;     // daemon certificate fingerprint (hex SHA-256)
+  string host_name = 6;
+  string os = 7;            // GOOS
+  string arch = 8;          // GOARCH
+}
+
+// ---- Pairing (frozen) ------------------------------------------------------
+//
+// The only service an unpaired controller can reach, and only while the
+// worker's pairing window is open. Everything else needs a pinned peer.
+
+service Pairing {
+  rpc Request(PairRequest) returns (PairResponse);
+  rpc Status(PairStatusRequest) returns (PairStatusResponse);
+}
+
+message PairRequest {
+  string host_name = 1;     // controller host name, shown on the worker
+}
+
+message PairResponse {
+  string code = 1;          // short code derived from both fingerprints
+  string daemon_id = 2;
+  string host_name = 3;     // worker host name
+}
+
+message PairStatusRequest {}
+
+enum PairState {
+  PAIR_STATE_UNSPECIFIED = 0;
+  PAIR_STATE_PENDING = 1;
+  PAIR_STATE_APPROVED = 2;
+  PAIR_STATE_REJECTED = 3;
+}
+
+message PairStatusResponse {
+  PairState state = 1;
+}
+
+// ---- Store (versioned) -----------------------------------------------------
+
+service Store {
+  // A manifest (or bare hashes) in, the hashes the receiver lacks out.
+  rpc HaveBlobs(HaveBlobsRequest) returns (HaveBlobsResponse);
+  // Controller to worker. Each blob is a run of chunks ending with last=true.
+  rpc PutBlobs(stream BlobChunk) returns (PutBlobsResponse);
+  // The files a job left under its pull paths, hashed into the worker store.
+  rpc OutputManifest(OutputManifestRequest) returns (Manifest);
+  // Worker to controller.
+  rpc GetBlobs(GetBlobsRequest) returns (stream BlobChunk);
+}
+
+message FileEntry {
+  string path = 1;          // relative, '/'-separated, exact case
+  int64 size = 2;
+  uint32 mode = 3;          // permission bits; only the executable bits matter
+  string hash = 4;          // hex SHA-256 of the content
+}
+
+message Manifest {
+  repeated FileEntry files = 1;
+}
+
+message HaveBlobsRequest {
+  repeated string hashes = 1;
+}
+
+message HaveBlobsResponse {
+  repeated string missing = 1;
+}
+
+message BlobChunk {
+  string hash = 1;          // set on every chunk of a blob
+  bytes data = 2;           // zstd-compressed when zstd is true
+  bool zstd = 3;
+  bool last = 4;            // last chunk of this blob
+}
+
+message PutBlobsResponse {
+  uint32 received = 1;      // blobs stored
+}
+
+message OutputManifestRequest {
+  string job_id = 1;
+}
+
+message GetBlobsRequest {
+  repeated string hashes = 1;
+}
+
+// ---- Jobs (versioned) ------------------------------------------------------
+
+service Jobs {
+  rpc Submit(SubmitRequest) returns (SubmitResponse);
+  // Replays the job's log from the start, then follows it until the job ends.
+  rpc Attach(AttachRequest) returns (stream AttachEvent);
+  rpc Get(GetJobRequest) returns (JobInfo);
+}
+
+message SourceIdentity {
+  string host_id = 1;       // controller host name
+  string path = 2;          // absolute path of the source folder
+  string branch = 3;
+  string commit = 4;
+  bool dirty = 5;
+}
+
+message SubmitRequest {
+  Manifest snapshot = 1;    // every blob must already be in the worker store
+  repeated string command = 2;
+  SourceIdentity source = 3;
+  repeated string pulls = 4; // extra pull paths on top of the allow entry's
+}
+
+message SubmitResponse {
+  string job_id = 1;
+  string allow_name = 2;    // the allowlist entry the command matched
+  string work_slug = 3;     // working copy slug, also the workgate resource
+}
+
+message AttachRequest {
+  string job_id = 1;
+}
+
+message JobEnd {
+  JobState state = 1;
+  int32 exit_code = 2;
+  string reason = 3;        // why, when the command did not run to its end
+}
+
+message AttachEvent {
+  oneof event {
+    bytes output = 1;       // stdout and stderr, merged, as the job wrote them
+    JobEnd end = 2;
+  }
+}
+
+enum JobState {
+  JOB_STATE_UNSPECIFIED = 0;
+  JOB_STATE_QUEUED = 1;     // waiting in the worker's workgate queue
+  JOB_STATE_RUNNING = 2;    // holding its resources
+  JOB_STATE_FINISHED = 3;   // the command ran; exit_code is its exit code
+  JOB_STATE_FAILED = 4;     // ended before or around the command; see reason
+  JOB_STATE_LOST = 5;       // the daemon stopped while the job ran
+}
+
+message GetJobRequest {
+  string job_id = 1;
+}
+
+message JobInfo {
+  string id = 1;
+  JobState state = 2;
+  int32 exit_code = 3;
+  string reason = 4;
+  string allow_name = 5;
+  string work_slug = 6;
+  int64 created_unix = 7;
+  int64 started_unix = 8;
+  int64 ended_unix = 9;
+  repeated string command = 10;
+}

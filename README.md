@@ -2,8 +2,113 @@
 
 Run heavy jobs (Unity test suites and Unity player builds) on another computer on the LAN.
 
-You run `workfarm` on your own machine (the controller). It ships the job's or project's files to a daemon on the worker and runs the job there under the worker's own [workgate](https://github.com/darchambault/workgate) queue. Live output and the exit code come back as if the job ran locally.
+You run `workfarm` on your own machine (the controller). It ships the project's files to a daemon on the worker and runs the job there under the worker's own [workgate](https://github.com/darchambault/workgate) queue. Live output and the exit code come back as if the job ran locally.
 
-The daemon finds itself on the network, pairs once with mutual TLS, keeps a warm working copy per source folder, and updates itself from the controller with signed releases.
+The daemon pairs once with mutual TLS, keeps a warm working copy per source folder, and (in later milestones) finds itself on the network and updates itself from the controller with signed releases.
 
-Status: design stage, not implemented yet.
+Status: milestone 1 of 6 (core run, manual host). Discovery, detach/attach, self-update, Unity requirements and incremental player pulls come next.
+
+## Quick start
+
+On the worker (it needs `workgate` on `PATH`):
+
+```sh
+workfarm daemon                 # listens on TCP 47820
+```
+
+On your machine:
+
+```sh
+workfarm pair 192.168.1.20      # prints a code such as Q3JD-RLTA
+```
+
+Back on the worker, check the code and approve it:
+
+```sh
+workfarm pending                # shows the same code
+workfarm approve Q3JD-RLTA
+```
+
+Then, in a project that has a `workfarm.toml`:
+
+```sh
+workfarm run -- powershell -File tools/validate.ps1 -Scope Full -SkipUnity
+```
+
+`run` exits with the job's exit code, or 255 if the connection to the worker is lost (the job keeps running there).
+
+## Commands
+
+```text
+Controller:
+  workfarm pair <address>[:port] [--name <name>]
+  workfarm hosts
+  workfarm unpair <name>
+  workfarm run [--host <name>] [--pull <path>]... -- <command> [args...]
+
+Worker:
+  workfarm daemon [--listen <addr>] [--workgate <path>]
+  workfarm pending [--open [<duration>]]
+  workfarm approve <code> | workfarm reject <code>
+  workfarm unpair --controller <id>
+
+Either:
+  workfarm id | workfarm version
+```
+
+## workfarm.toml
+
+Each project declares its file set, the folders the worker keeps, an optional prepare hook, the commands it allows and the results to bring back:
+
+```toml
+[files]
+exclude  = ["art/avatars/**"]          # on top of .gitignore
+preserve = ["Library/**", "**/bin/**", "**/obj/**", ".artifacts/**"]
+
+[prepare]
+command = ["powershell", "-NoProfile", "-File", "tools/workfarm-prepare.ps1"]
+
+[[allow]]
+name    = "contracts-full"
+command = ["powershell", "-File", "tools/validate.ps1", "-Scope", "Full", "-SkipUnity", "*"]
+pull    = [".artifacts/validation"]
+resources = []                         # extra workgate resources, e.g. ["gpu"]
+```
+
+- **File set.** In a git work tree: tracked files plus untracked files that are not ignored, uncommitted changes included. Without git: `[files].include` (default everything) minus `exclude`. Secret files (`.env*`, `*.pfx`, `*.pem`, `*.key`, `id_*`, `credentials*.json`, `.claude/settings.local.json`) never leave the controller.
+- **Preserve.** Folders the worker keeps between runs (build output, Unity Library). They never enter a snapshot, materializing never touches them, and a run refuses to start if the file set includes one.
+- **Allowlist.** A command must match an entry: fixed arguments equal, and a final `"*"` takes any further arguments. Arguments are passed as a list, never through a shell. An allowed command must not take workgate locks itself; the daemon already holds them.
+- **Results** from `pull` (and `--pull`) land in `.workfarm/results/<host>/<job>/`, never in the project's own artifact folders.
+
+## How a run works
+
+1. The controller hashes the file set (a cache keyed by size and mtime skips unchanged files), asks the worker which blobs it lacks, and streams only those, zstd-compressed, into the worker's content-addressed store.
+2. The daemon checks the command against the snapshot's `workfarm.toml` and starts `workgate run <working-copy-slug>[,resources] -- workfarm exec <job>`. The job waits in the worker's normal queue.
+3. Inside the hold, `workfarm exec` brings the working copy to the snapshot: unchanged files are left untouched (mtime included), changed files are written through a temporary name, files a previous snapshot held are deleted, files a job changed are restored, and files workfarm never wrote are never deleted. Then it runs the prepare hook and the command, and hashes the pull paths into the store before the hold ends.
+4. Output streams back live; the outputs come back through the controller's own store, so only blobs it lacks travel.
+
+## Security
+
+Discovery (later) only says where a daemon is; trust comes only from pairing. Both sides pin each other's self-signed certificate, and every connection is mutual TLS 1.3 against the pins. An unknown controller is dropped during the TLS handshake unless the worker's pairing window is open: while no controller is paired yet, or for 15 minutes after `workfarm pending --open`. Even then it can only request pairing; a person at the worker approves the code, which covers both certificates, so a machine in the middle shows a different code.
+
+The allowlist guards against mistakes, not against a paired controller: it travels in the snapshot. Pair only controllers you trust to run code on the worker. The daemon runs as the logged-in user and writes only inside its data folder.
+
+## Data
+
+`%LOCALAPPDATA%\workfarm` (or `$WORKFARM_HOME`):
+
+- `controller\` identity, `hosts.toml` (paired workers, also the manual host list), hash cache, store.
+- `daemon\` identity, `controllers.json`, pending requests, store, `work\<controller>\<slug>\` working copies, `jobs\<id>\` logs and results.
+
+## Building
+
+```sh
+go build ./cmd/workfarm
+go test ./...
+```
+
+`go generate ./internal/wfpb` regenerates the protocol code (needs `protoc`, `protoc-gen-go` and `protoc-gen-go-grpc`).
+
+## License
+
+MIT
