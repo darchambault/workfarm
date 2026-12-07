@@ -1,0 +1,23 @@
+# Build artifacts
+*.exe
+/workfarm
+/dist/
+
+# Go
+*.test
+*.out
+/vendor/
+
+# Secrets and local state (TLS keys, pairing data, signing keys)
+*.pem
+*.key
+*.p12
+*.pfx
+.env
+.env.*
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
