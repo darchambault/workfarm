@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/darchambault/workfarm/internal/awake"
 	"io"
 	"log"
 	"net"
@@ -516,7 +517,9 @@ func (d *Daemon) start(job *jobs.Job, dir jobs.Dir, workgate string) error {
 	d.mu.Lock()
 	d.running[job.ID] = true
 	d.mu.Unlock()
+	release := awake.Hold()
 	go func() {
+		defer release()
 		err := cmd.Wait()
 		if guard != nil {
 			guard.close()
