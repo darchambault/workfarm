@@ -47,7 +47,7 @@ Controller:
   workfarm run [--host <name>] [--pull <path>]... -- <command> [args...]
 
 Worker:
-  workfarm daemon [--listen <addr>] [--workgate <path>]
+  workfarm daemon [--listen <addr>] [--workgate <path>] [--stay-awake]
   workfarm pending [--open [<duration>]]
   workfarm approve <code> | workfarm reject <code>
   workfarm unpair --controller <id>
@@ -86,6 +86,8 @@ resources = []                         # extra workgate resources, e.g. ["gpu"]
 2. The daemon checks the command against the snapshot's `workfarm.toml` and starts `workgate run <working-copy-slug>[,resources] -- workfarm exec <job>`. The job waits in the worker's normal queue.
 3. Inside the hold, `workfarm exec` brings the working copy to the snapshot: unchanged files are left untouched (mtime included), changed files are written through a temporary name, files a previous snapshot held are deleted, files a job changed are restored, and files workfarm never wrote are never deleted. Then it runs the prepare hook and the command, and hashes the pull paths into the store before the hold ends.
 4. Output streams back live; the outputs come back through the controller's own store, so only blobs it lacks travel.
+
+While a job runs, the daemon blocks idle sleep on Windows. The display can still turn off. With `--stay-awake`, it blocks idle sleep for as long as it runs on AC power, so a worker whose daemon starts at logon is reachable whenever its user is logged in and sleeps normally otherwise.
 
 ## Security
 

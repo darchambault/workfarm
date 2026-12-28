@@ -7,7 +7,11 @@
 // put the machine to sleep on purpose.
 package awake
 
-import "sync"
+import (
+	"context"
+	"sync"
+	"time"
+)
 
 var (
 	mu    sync.Mutex
@@ -33,5 +37,36 @@ func Hold() (release func()) {
 			}
 			mu.Unlock()
 		})
+	}
+}
+
+// WhileOnAC keeps the machine awake for as long as ctx lives, but only while
+// it runs on mains power: on battery the machine's own settings apply. It
+// checks the power source once a minute.
+func WhileOnAC(ctx context.Context) {
+	var release func()
+	check := func() {
+		on := onAC()
+		switch {
+		case on && release == nil:
+			release = Hold()
+		case !on && release != nil:
+			release()
+			release = nil
+		}
+	}
+	check()
+	t := time.NewTicker(time.Minute)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			if release != nil {
+				release()
+			}
+			return
+		case <-t.C:
+			check()
+		}
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/darchambault/workfarm/internal/awake"
 	"net"
 	"os"
 	"os/signal"
@@ -45,7 +46,7 @@ On your machine (the controller):
   workfarm run [--host <name>] [--pull <path>]... -- <command> [args...]
 
 On a worker:
-  workfarm daemon [--listen <addr>] [--workgate <path>]
+  workfarm daemon [--listen <addr>] [--workgate <path>] [--stay-awake]
   workfarm pending [--open [<duration>]]           pairing requests, paired controllers
   workfarm approve <code>                          approve a pairing request
   workfarm reject <code>                           refuse a pairing request
@@ -283,6 +284,7 @@ func cmdDaemon(args []string) int {
 	fs := newFlags("daemon")
 	listen := fs.String("listen", fmt.Sprintf(":%d", daemon.DefaultPort), "address to listen on")
 	wg := fs.String("workgate", os.Getenv("WORKFARM_WORKGATE"), "path to workgate (default: found on PATH)")
+	stayAwake := fs.Bool("stay-awake", false, "keep this machine from idle sleep while the daemon runs on AC power, not only during jobs")
 	if err := fs.Parse(args); err != nil || fs.NArg() != 0 {
 		return exitUsage
 	}
@@ -301,6 +303,9 @@ func cmdDaemon(args []string) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
+	if *stayAwake {
+		go awake.WhileOnAC(ctx)
+	}
 	if err := d.Serve(ctx); err != nil {
 		return fail(exitInternal, "%v", err)
 	}
