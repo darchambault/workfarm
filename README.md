@@ -6,7 +6,7 @@ You run `workfarm` on your own machine (the controller). It ships the project's 
 
 The daemon pairs once with mutual TLS, keeps a warm working copy per source folder, and (in later milestones) finds itself on the network and updates itself from the controller with signed releases.
 
-Status: milestone 1 of 6 (core run, manual host). Discovery, detach/attach, self-update, Unity requirements and incremental player pulls come next.
+Status: milestone 2 of 6 (jobs that outlive the connection). Discovery, self-update, Unity requirements and incremental player pulls come next.
 
 ## Quick start
 
@@ -35,7 +35,16 @@ Then, in a project that has a `workfarm.toml`:
 workfarm run -- powershell -File tools/validate.ps1 -Scope Full -SkipUnity
 ```
 
-`run` exits with the job's exit code, or 255 if the connection to the worker is lost (the job keeps running there).
+`run` exits with the job's exit code, or 255 if the connection to the worker is lost. The job keeps running there either way: closing the controller, Ctrl+C, a dropped network or a sleeping laptop only detach from it.
+
+```sh
+workfarm run --detach -- powershell -File tools/validate.ps1 -Scope Full -SkipUnity
+workfarm jobs                   # your jobs on every worker
+workfarm attach 6af71e          # replay the log from the start, follow it, pull results
+workfarm cancel 6af71e          # stop it; a queued job leaves the queue
+```
+
+A job is named by its id (`20261227-145838-6af71e`) or its last six characters. `attach` exits with the job's exit code, and 130 for a canceled job. Each run, attach and `results` also saves the whole log as `.workfarm/results/<host>/<job>.log`.
 
 ## Commands
 
@@ -44,7 +53,12 @@ Controller:
   workfarm pair <address>[:port] [--name <name>]
   workfarm hosts
   workfarm unpair <name>
-  workfarm run [--host <name>] [--pull <path>]... -- <command> [args...]
+  workfarm run [--host <name>] [--detach] [--pull <path>]... -- <command> [args...]
+  workfarm attach <job>       replay the log, follow it to the end, pull results
+  workfarm logs <job>         print the log so far
+  workfarm cancel <job>       stop a queued or running job
+  workfarm jobs [--host <name>] [--limit <n>]
+  workfarm results <job>      pull an ended job's results and log (lost jobs too)
 
 Worker:
   workfarm daemon [--listen <addr>] [--workgate <path>] [--stay-awake]
@@ -88,6 +102,8 @@ resources = []                         # extra workgate resources, e.g. ["gpu"]
 4. Output streams back live; the outputs come back through the controller's own store, so only blobs it lacks travel.
 
 While a job runs, the daemon blocks idle sleep on Windows. The display can still turn off. With `--stay-awake`, it blocks idle sleep for as long as it runs on AC power, so a worker whose daemon starts at logon is reachable whenever its user is logged in and sleeps normally otherwise.
+
+If the daemon itself stops (sign-out, reboot, crash), the jobs it was running end with it: workgate's Job Object takes the command down and the queue frees the working copy. When the daemon starts again it marks them `lost`; their logs end where the worker stopped, and `workfarm results` still fetches them. Resubmit a lost job.
 
 ## Security
 

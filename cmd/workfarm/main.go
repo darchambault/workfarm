@@ -8,7 +8,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"github.com/darchambault/workfarm/internal/awake"
 	"net"
 	"os"
 	"os/signal"
@@ -18,6 +17,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/darchambault/workfarm/internal/awake"
 	"github.com/darchambault/workfarm/internal/controller"
 	"github.com/darchambault/workfarm/internal/daemon"
 	"github.com/darchambault/workfarm/internal/execjob"
@@ -27,6 +27,7 @@ import (
 	"github.com/darchambault/workfarm/internal/store"
 	"github.com/darchambault/workfarm/internal/trust"
 	"github.com/darchambault/workfarm/internal/version"
+	"github.com/darchambault/workfarm/internal/wfpb"
 )
 
 // Exit codes for workfarm's own failures. A run otherwise exits with the
@@ -43,7 +44,16 @@ On your machine (the controller):
   workfarm pair <address>[:port] [--name <name>]   pair with a worker
   workfarm hosts                                   list paired workers
   workfarm unpair <name>                           forget a worker
-  workfarm run [--host <name>] [--pull <path>]... -- <command> [args...]
+  workfarm run [--host <name>] [--detach] [--pull <path>]... -- <command> [args...]
+  workfarm attach <job>                            replay a job's log, follow it, pull its results
+  workfarm logs <job>                              print a job's log so far
+  workfarm cancel <job>                            stop a queued or running job
+  workfarm jobs [--host <name>] [--limit <n>]      your jobs on each worker
+  workfarm results <job>                           pull an ended job's results and log again
+
+  <job> is a job id or its last six characters. A job outlives the
+  connection: if the controller stops or the network drops, the job keeps
+  running and attach picks it up again.
 
 On a worker:
   workfarm daemon [--listen <addr>] [--workgate <path>] [--stay-awake]
@@ -72,6 +82,16 @@ func run(args []string) int {
 	switch cmd {
 	case "run":
 		return cmdRun(rest)
+	case "attach":
+		return cmdAttach(rest)
+	case "logs":
+		return cmdLogs(rest)
+	case "cancel":
+		return cmdCancel(rest)
+	case "jobs":
+		return cmdJobs(rest)
+	case "results":
+		return cmdResults(rest)
 	case "pair":
 		return cmdPair(rest)
 	case "hosts":
@@ -156,6 +176,7 @@ func parseInterleaved(fs *flag.FlagSet, args []string) ([]string, error) {
 func cmdRun(args []string) int {
 	fs := newFlags("run")
 	host := fs.String("host", "", "worker to run on (default: the only paired worker)")
+	detach := fs.Bool("detach", false, "return as soon as the job is queued")
 	var pulls multiFlag
 	fs.Var(&pulls, "pull", "path in the project to bring back after the job (repeatable)")
 	if err := fs.Parse(args); err != nil {
@@ -171,20 +192,182 @@ func cmdRun(args []string) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	res, err := c.Run(ctx, controller.RunOptions{Host: *host, Pulls: pulls, Command: command})
+	res, err := c.Run(ctx, controller.RunOptions{Host: *host, Pulls: pulls, Command: command, Detach: *detach})
 	if err != nil {
-		var te *controller.TransportError
-		if errors.As(err, &te) || ctx.Err() != nil {
-			if res != nil && res.JobID != "" {
-				fmt.Fprintf(os.Stderr, "workfarm: %v\n", err)
-				fmt.Fprintf(os.Stderr, "workfarm: job %s continues on %s\n", res.JobID, res.Host)
-				return exitTransport
-			}
-			return fail(exitTransport, "%v", err)
-		}
-		return fail(exitInternal, "%v", err)
+		return runFailure(ctx, res, err)
 	}
 	return res.ExitCode
+}
+
+// runFailure reports a run or attach that did not see its job end. A job
+// that was submitted keeps running on the worker.
+func runFailure(ctx context.Context, res *controller.RunResult, err error) int {
+	var te *controller.TransportError
+	if errors.As(err, &te) || ctx.Err() != nil {
+		if res != nil && res.JobID != "" {
+			if ctx.Err() != nil {
+				fmt.Fprintf(os.Stderr, "workfarm: detached from job %s; it continues on %s\n", res.JobID, res.Host)
+			} else {
+				fmt.Fprintf(os.Stderr, "workfarm: %v\n", err)
+				fmt.Fprintf(os.Stderr, "workfarm: job %s continues on %s\n", res.JobID, res.Host)
+			}
+			fmt.Fprintf(os.Stderr, "workfarm: `workfarm attach %s` follows it again; `workfarm cancel %s` stops it\n", res.JobID, res.JobID)
+			return exitTransport
+		}
+		return fail(exitTransport, "%v", err)
+	}
+	return fail(exitInternal, "%v", err)
+}
+
+// jobArgs parses `<cmd> [--host <name>] <job>`.
+func jobArgs(name string, args []string) (*controller.Controller, controller.JobRef, int) {
+	fs := newFlags(name)
+	host := fs.String("host", "", "worker that holds the job, if this controller has no record of it")
+	rest, err := parseInterleaved(fs, args)
+	if err != nil || len(rest) != 1 {
+		fmt.Fprintf(os.Stderr, "usage: workfarm %s [--host <name>] <job>\n", name)
+		return nil, controller.JobRef{}, exitUsage
+	}
+	c, code := newController()
+	if c == nil {
+		return nil, controller.JobRef{}, code
+	}
+	ref, err := c.ResolveJob(rest[0], *host)
+	if err != nil {
+		return nil, controller.JobRef{}, fail(exitUsage, "%v", err)
+	}
+	return c, ref, 0
+}
+
+func cmdAttach(args []string) int {
+	c, ref, code := jobArgs("attach", args)
+	if c == nil {
+		return code
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	res, err := c.Attach(ctx, ref)
+	if err != nil {
+		return runFailure(ctx, res, err)
+	}
+	return res.ExitCode
+}
+
+func cmdLogs(args []string) int {
+	c, ref, code := jobArgs("logs", args)
+	if c == nil {
+		return code
+	}
+	end, err := c.Logs(context.Background(), ref)
+	if err != nil {
+		return jobFailure(err)
+	}
+	if end == nil {
+		fmt.Fprintf(os.Stderr, "[workfarm] job %s is still running; `workfarm attach %s` follows it\n", ref.ID, ref.ID)
+	}
+	return 0
+}
+
+func jobFailure(err error) int {
+	var te *controller.TransportError
+	if errors.As(err, &te) {
+		return fail(exitTransport, "%v", err)
+	}
+	return fail(exitInternal, "%v", err)
+}
+
+func cmdCancel(args []string) int {
+	c, ref, code := jobArgs("cancel", args)
+	if c == nil {
+		return code
+	}
+	info, err := c.Cancel(context.Background(), ref)
+	if err != nil {
+		return jobFailure(err)
+	}
+	switch {
+	case info.State == wfpb.JobState_JOB_STATE_CANCELED:
+		fmt.Printf("Canceled job %s on %s: %s.\n", ref.ID, ref.Host.Name, info.Reason)
+	case controller.Ended(info.State):
+		fmt.Printf("Job %s on %s had already ended (%s).\n", ref.ID, ref.Host.Name, jobState(info))
+	default:
+		fmt.Printf("Asked %s to stop job %s; it is still %s.\n", ref.Host.Name, ref.ID, jobState(info))
+		return 1
+	}
+	return 0
+}
+
+func jobState(in *wfpb.JobInfo) string {
+	st := strings.ToLower(strings.TrimPrefix(in.State.String(), "JOB_STATE_"))
+	if in.State == wfpb.JobState_JOB_STATE_FINISHED {
+		return fmt.Sprintf("%s, exit %d", st, in.ExitCode)
+	}
+	return st
+}
+
+func cmdJobs(args []string) int {
+	fs := newFlags("jobs")
+	host := fs.String("host", "", "only this worker")
+	limit := fs.Int("limit", 20, "newest jobs to show per worker")
+	if err := fs.Parse(args); err != nil || fs.NArg() != 0 {
+		return exitUsage
+	}
+	c, code := newController()
+	if c == nil {
+		return code
+	}
+	lists, err := c.Jobs(context.Background(), *host, *limit)
+	if err != nil {
+		return fail(exitInternal, "%v", err)
+	}
+	tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "JOB\tHOST\tSTATE\tSTARTED\tTOOK\tENTRY\tSOURCE")
+	failed := 0
+	now := time.Now()
+	for _, l := range lists {
+		if l.Err != nil {
+			fmt.Fprintf(os.Stderr, "workfarm: %s: %v\n", l.Host.Name, l.Err)
+			failed++
+			continue
+		}
+		for _, j := range l.Jobs {
+			started, took := "-", "-"
+			if j.StartedUnix > 0 {
+				st := time.Unix(j.StartedUnix, 0)
+				started = st.Local().Format("Jan 02 15:04")
+				until := now
+				if j.EndedUnix > 0 {
+					until = time.Unix(j.EndedUnix, 0)
+				}
+				took = until.Sub(st).Round(time.Second).String()
+			}
+			src := j.SourcePath
+			if j.Branch != "" {
+				src += " (" + j.Branch + ")"
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", j.Id, l.Host.Name, jobState(j), started, took, j.AllowName, src)
+		}
+	}
+	tw.Flush()
+	if failed == len(lists) {
+		return exitTransport
+	}
+	return 0
+}
+
+func cmdResults(args []string) int {
+	c, ref, code := jobArgs("results", args)
+	if c == nil {
+		return code
+	}
+	res, err := c.Results(context.Background(), ref)
+	if err != nil {
+		return jobFailure(err)
+	}
+	if res.Results == "" {
+		fmt.Fprintf(os.Stderr, "[workfarm] job %s left no outputs\n", ref.ID)
+	}
+	return 0
 }
 
 func withPort(addr string) string {

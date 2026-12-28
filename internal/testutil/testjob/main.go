@@ -1,7 +1,9 @@
 // Command testjob is the job tests run on the worker: it prints the files
 // it sees, writes out/artifact.txt, counts its runs in cache/count.txt
-// (a preserve folder), optionally rewrites a tracked file, and exits with
-// the code given as its first argument.
+// (a preserve folder), then acts on its other arguments in order:
+// mutate=<file> rewrites a file, sleep=<duration> prints a line before and
+// after sleeping, touch=<path> creates a file. It exits with the code given
+// as its first argument.
 package main
 
 import (
@@ -11,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 func main() {
@@ -37,6 +40,15 @@ func main() {
 	for _, a := range os.Args[2:] {
 		if rest, ok := strings.CutPrefix(a, "mutate="); ok {
 			os.WriteFile(rest, []byte("mutated by the job\n"), 0o644)
+		}
+		if rest, ok := strings.CutPrefix(a, "sleep="); ok {
+			d, _ := time.ParseDuration(rest)
+			fmt.Println("before sleep")
+			time.Sleep(d)
+			fmt.Println("after sleep")
+		}
+		if rest, ok := strings.CutPrefix(a, "touch="); ok {
+			os.WriteFile(rest, nil, 0o644)
 		}
 	}
 	fmt.Fprintln(os.Stderr, "stderr line")

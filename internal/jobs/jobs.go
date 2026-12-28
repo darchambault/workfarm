@@ -11,6 +11,7 @@
 //	started.json  written by exec once it holds the resources
 //	result.json   written by exec when the command (or prepare) ends
 //	outputs.pb    the files under the pull paths, hashed into the store
+//	cancel.json   written by the daemon when a controller cancels the job
 //	end.json      written by the daemon: the job's final state
 package jobs
 
@@ -69,6 +70,12 @@ type End struct {
 	At       time.Time     `json:"at"`
 }
 
+// Cancel is cancel.json: who stopped the job, and when.
+type Cancel struct {
+	By string    `json:"by"`
+	At time.Time `json:"at"`
+}
+
 // Dir is a job's folder.
 type Dir string
 
@@ -85,6 +92,14 @@ func (d Dir) ReadJob() (*Job, error)       { var j Job; return &j, fsutil.ReadJS
 func (d Dir) WriteStarted(s Started) error { return fsutil.WriteJSON(d.path("started.json"), s) }
 func (d Dir) WriteResult(r Result) error   { return fsutil.WriteJSON(d.path("result.json"), r) }
 func (d Dir) WriteEnd(e End) error         { return fsutil.WriteJSON(d.path("end.json"), e) }
+func (d Dir) WriteCancel(c Cancel) error   { return fsutil.WriteJSON(d.path("cancel.json"), c) }
+
+// ReadCancel reports whether the job was canceled.
+func (d Dir) ReadCancel() (Cancel, bool) {
+	var c Cancel
+	err := fsutil.ReadJSON(d.path("cancel.json"), &c)
+	return c, err == nil
+}
 
 // ReadStarted returns started.json, if exec got that far.
 func (d Dir) ReadStarted() (Started, bool) {

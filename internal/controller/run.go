@@ -45,6 +45,7 @@ type RunOptions struct {
 	Host    string   // host name; the only paired host if empty
 	Pulls   []string // extra pull paths
 	Command []string
+	Detach  bool // return once the job is queued
 }
 
 // RunResult is how a run ended.
@@ -135,30 +136,29 @@ func (c *Controller) Run(ctx context.Context, o RunOptions) (*RunResult, error) 
 		return nil, fmt.Errorf("%s refused the job: %s", host.Name, statusMessage(err))
 	}
 	res := &RunResult{JobID: sub.JobId, Host: host.Name}
+	c.saveJob(JobRecord{ID: sub.JobId, Host: host.Name, Root: root, Allow: sub.AllowName,
+		Command: o.Command, Created: time.Now().UTC()})
 	c.say("job %s on %s (%s), working copy %s", sub.JobId, host.Name, sub.AllowName, sub.WorkSlug)
+	if o.Detach {
+		c.say("detached: `workfarm attach %s` follows it, `workfarm cancel %s` stops it", shortID(sub.JobId), shortID(sub.JobId))
+		return res, nil
+	}
 
-	end, err := c.follow(ctx, conn, sub.JobId)
+	ref := JobRef{ID: sub.JobId, Host: host, Root: root}
+	end, err := c.follow(ctx, conn, sub.JobId, c.logFile(root, nil, ref))
 	if err != nil {
 		return res, &TransportError{fmt.Errorf("lost the connection to %s; job %s keeps running there: %w", host.Name, sub.JobId, err)}
 	}
-	res.End = end
-	res.ExitCode = exitCode(end)
+	return c.finish(ctx, conn, res, end, root, nil), nil
+}
 
-	if dir, err := c.pull(ctx, conn, root, sub.JobId); err != nil {
-		c.say("pulling results failed: %v", err)
-		if res.ExitCode == 0 {
-			res.ExitCode = 1
-		}
-	} else {
-		res.Results = dir
+// shortID is the part of a job id that is enough to name it: the random
+// suffix.
+func shortID(id string) string {
+	if i := strings.LastIndexByte(id, '-'); i >= 0 {
+		return id[i+1:]
 	}
-	switch end.State {
-	case wfpb.JobState_JOB_STATE_FINISHED:
-		c.say("job %s finished with exit code %d", sub.JobId, end.ExitCode)
-	default:
-		c.say("job %s %s: %s", sub.JobId, stateWord(end.State), end.Reason)
-	}
-	return res, nil
+	return id
 }
 
 func stateWord(s wfpb.JobState) string {
@@ -166,8 +166,11 @@ func stateWord(s wfpb.JobState) string {
 }
 
 func exitCode(e *wfpb.JobEnd) int {
-	if e.State == wfpb.JobState_JOB_STATE_FINISHED {
+	switch e.State {
+	case wfpb.JobState_JOB_STATE_FINISHED:
 		return int(e.ExitCode)
+	case wfpb.JobState_JOB_STATE_CANCELED:
+		return 130
 	}
 	if e.ExitCode > 0 && e.ExitCode < 255 {
 		return int(e.ExitCode)
@@ -247,8 +250,12 @@ func (c *Controller) sendSnapshot(ctx context.Context, conn *Conn, root string, 
 	}
 }
 
-// follow streams the job's log to c.Out until the job ends.
-func (c *Controller) follow(ctx context.Context, conn *Conn, jobID string) (*wfpb.JobEnd, error) {
+// follow streams the job's log from the start to c.Out, and to keep if
+// it is not nil, until the job ends. It closes keep.
+func (c *Controller) follow(ctx context.Context, conn *Conn, jobID string, keep io.WriteCloser) (*wfpb.JobEnd, error) {
+	if keep != nil {
+		defer keep.Close()
+	}
 	stream, err := conn.Jobs.Attach(ctx, &wfpb.AttachRequest{JobId: jobID})
 	if err != nil {
 		return nil, err
@@ -264,6 +271,9 @@ func (c *Controller) follow(ctx context.Context, conn *Conn, jobID string) (*wfp
 		switch e := ev.Event.(type) {
 		case *wfpb.AttachEvent_Output:
 			c.Out.Write(e.Output)
+			if keep != nil {
+				keep.Write(e.Output)
+			}
 		case *wfpb.AttachEvent_End:
 			return e.End, nil
 		}

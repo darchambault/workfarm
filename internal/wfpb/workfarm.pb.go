@@ -93,6 +93,7 @@ const (
 	JobState_JOB_STATE_FINISHED    JobState = 3 // the command ran; exit_code is its exit code
 	JobState_JOB_STATE_FAILED      JobState = 4 // ended before or around the command; see reason
 	JobState_JOB_STATE_LOST        JobState = 5 // the daemon stopped while the job ran
+	JobState_JOB_STATE_CANCELED    JobState = 6 // stopped by workfarm cancel
 )
 
 // Enum value maps for JobState.
@@ -104,6 +105,7 @@ var (
 		3: "JOB_STATE_FINISHED",
 		4: "JOB_STATE_FAILED",
 		5: "JOB_STATE_LOST",
+		6: "JOB_STATE_CANCELED",
 	}
 	JobState_value = map[string]int32{
 		"JOB_STATE_UNSPECIFIED": 0,
@@ -112,6 +114,7 @@ var (
 		"JOB_STATE_FINISHED":    3,
 		"JOB_STATE_FAILED":      4,
 		"JOB_STATE_LOST":        5,
+		"JOB_STATE_CANCELED":    6,
 	}
 )
 
@@ -1101,6 +1104,7 @@ func (x *SubmitResponse) GetWorkSlug() string {
 type AttachRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	JobId         string                 `protobuf:"bytes,1,opt,name=job_id,json=jobId,proto3" json:"job_id,omitempty"`
+	NoFollow      bool                   `protobuf:"varint,2,opt,name=no_follow,json=noFollow,proto3" json:"no_follow,omitempty"` // send the log so far, then stop
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1140,6 +1144,13 @@ func (x *AttachRequest) GetJobId() string {
 		return x.JobId
 	}
 	return ""
+}
+
+func (x *AttachRequest) GetNoFollow() bool {
+	if x != nil {
+		return x.NoFollow
+	}
+	return false
 }
 
 type JobEnd struct {
@@ -1340,6 +1351,9 @@ type JobInfo struct {
 	StartedUnix   int64                  `protobuf:"varint,8,opt,name=started_unix,json=startedUnix,proto3" json:"started_unix,omitempty"`
 	EndedUnix     int64                  `protobuf:"varint,9,opt,name=ended_unix,json=endedUnix,proto3" json:"ended_unix,omitempty"`
 	Command       []string               `protobuf:"bytes,10,rep,name=command,proto3" json:"command,omitempty"`
+	SourcePath    string                 `protobuf:"bytes,11,opt,name=source_path,json=sourcePath,proto3" json:"source_path,omitempty"` // the controller's project folder
+	Branch        string                 `protobuf:"bytes,12,opt,name=branch,proto3" json:"branch,omitempty"`
+	Commit        string                 `protobuf:"bytes,13,opt,name=commit,proto3" json:"commit,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1444,6 +1458,159 @@ func (x *JobInfo) GetCommand() []string {
 	return nil
 }
 
+func (x *JobInfo) GetSourcePath() string {
+	if x != nil {
+		return x.SourcePath
+	}
+	return ""
+}
+
+func (x *JobInfo) GetBranch() string {
+	if x != nil {
+		return x.Branch
+	}
+	return ""
+}
+
+func (x *JobInfo) GetCommit() string {
+	if x != nil {
+		return x.Commit
+	}
+	return ""
+}
+
+type CancelJobRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	JobId         string                 `protobuf:"bytes,1,opt,name=job_id,json=jobId,proto3" json:"job_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CancelJobRequest) Reset() {
+	*x = CancelJobRequest{}
+	mi := &file_workfarm_proto_msgTypes[22]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CancelJobRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CancelJobRequest) ProtoMessage() {}
+
+func (x *CancelJobRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_workfarm_proto_msgTypes[22]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CancelJobRequest.ProtoReflect.Descriptor instead.
+func (*CancelJobRequest) Descriptor() ([]byte, []int) {
+	return file_workfarm_proto_rawDescGZIP(), []int{22}
+}
+
+func (x *CancelJobRequest) GetJobId() string {
+	if x != nil {
+		return x.JobId
+	}
+	return ""
+}
+
+type ListJobsRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Limit         int32                  `protobuf:"varint,1,opt,name=limit,proto3" json:"limit,omitempty"` // 0: the 50 newest
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListJobsRequest) Reset() {
+	*x = ListJobsRequest{}
+	mi := &file_workfarm_proto_msgTypes[23]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListJobsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListJobsRequest) ProtoMessage() {}
+
+func (x *ListJobsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_workfarm_proto_msgTypes[23]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListJobsRequest.ProtoReflect.Descriptor instead.
+func (*ListJobsRequest) Descriptor() ([]byte, []int) {
+	return file_workfarm_proto_rawDescGZIP(), []int{23}
+}
+
+func (x *ListJobsRequest) GetLimit() int32 {
+	if x != nil {
+		return x.Limit
+	}
+	return 0
+}
+
+type ListJobsResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Jobs          []*JobInfo             `protobuf:"bytes,1,rep,name=jobs,proto3" json:"jobs,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListJobsResponse) Reset() {
+	*x = ListJobsResponse{}
+	mi := &file_workfarm_proto_msgTypes[24]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListJobsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListJobsResponse) ProtoMessage() {}
+
+func (x *ListJobsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_workfarm_proto_msgTypes[24]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListJobsResponse.ProtoReflect.Descriptor instead.
+func (*ListJobsResponse) Descriptor() ([]byte, []int) {
+	return file_workfarm_proto_rawDescGZIP(), []int{24}
+}
+
+func (x *ListJobsResponse) GetJobs() []*JobInfo {
+	if x != nil {
+		return x.Jobs
+	}
+	return nil
+}
+
 var File_workfarm_proto protoreflect.FileDescriptor
 
 const file_workfarm_proto_rawDesc = "" +
@@ -1509,9 +1676,10 @@ const file_workfarm_proto_rawDesc = "" +
 	"\x06job_id\x18\x01 \x01(\tR\x05jobId\x12\x1d\n" +
 	"\n" +
 	"allow_name\x18\x02 \x01(\tR\tallowName\x12\x1b\n" +
-	"\twork_slug\x18\x03 \x01(\tR\bworkSlug\"&\n" +
+	"\twork_slug\x18\x03 \x01(\tR\bworkSlug\"C\n" +
 	"\rAttachRequest\x12\x15\n" +
-	"\x06job_id\x18\x01 \x01(\tR\x05jobId\"j\n" +
+	"\x06job_id\x18\x01 \x01(\tR\x05jobId\x12\x1b\n" +
+	"\tno_follow\x18\x02 \x01(\bR\bnoFollow\"j\n" +
 	"\x06JobEnd\x12+\n" +
 	"\x05state\x18\x01 \x01(\x0e2\x15.workfarm.v1.JobStateR\x05state\x12\x1b\n" +
 	"\texit_code\x18\x02 \x01(\x05R\bexitCode\x12\x16\n" +
@@ -1521,7 +1689,7 @@ const file_workfarm_proto_rawDesc = "" +
 	"\x03end\x18\x02 \x01(\v2\x13.workfarm.v1.JobEndH\x00R\x03endB\a\n" +
 	"\x05event\"&\n" +
 	"\rGetJobRequest\x12\x15\n" +
-	"\x06job_id\x18\x01 \x01(\tR\x05jobId\"\xb6\x02\n" +
+	"\x06job_id\x18\x01 \x01(\tR\x05jobId\"\x87\x03\n" +
 	"\aJobInfo\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12+\n" +
 	"\x05state\x18\x02 \x01(\x0e2\x15.workfarm.v1.JobStateR\x05state\x12\x1b\n" +
@@ -1535,19 +1703,30 @@ const file_workfarm_proto_rawDesc = "" +
 	"\n" +
 	"ended_unix\x18\t \x01(\x03R\tendedUnix\x12\x18\n" +
 	"\acommand\x18\n" +
-	" \x03(\tR\acommand*q\n" +
+	" \x03(\tR\acommand\x12\x1f\n" +
+	"\vsource_path\x18\v \x01(\tR\n" +
+	"sourcePath\x12\x16\n" +
+	"\x06branch\x18\f \x01(\tR\x06branch\x12\x16\n" +
+	"\x06commit\x18\r \x01(\tR\x06commit\")\n" +
+	"\x10CancelJobRequest\x12\x15\n" +
+	"\x06job_id\x18\x01 \x01(\tR\x05jobId\"'\n" +
+	"\x0fListJobsRequest\x12\x14\n" +
+	"\x05limit\x18\x01 \x01(\x05R\x05limit\"<\n" +
+	"\x10ListJobsResponse\x12(\n" +
+	"\x04jobs\x18\x01 \x03(\v2\x14.workfarm.v1.JobInfoR\x04jobs*q\n" +
 	"\tPairState\x12\x1a\n" +
 	"\x16PAIR_STATE_UNSPECIFIED\x10\x00\x12\x16\n" +
 	"\x12PAIR_STATE_PENDING\x10\x01\x12\x17\n" +
 	"\x13PAIR_STATE_APPROVED\x10\x02\x12\x17\n" +
-	"\x13PAIR_STATE_REJECTED\x10\x03*\x94\x01\n" +
+	"\x13PAIR_STATE_REJECTED\x10\x03*\xac\x01\n" +
 	"\bJobState\x12\x19\n" +
 	"\x15JOB_STATE_UNSPECIFIED\x10\x00\x12\x14\n" +
 	"\x10JOB_STATE_QUEUED\x10\x01\x12\x15\n" +
 	"\x11JOB_STATE_RUNNING\x10\x02\x12\x16\n" +
 	"\x12JOB_STATE_FINISHED\x10\x03\x12\x14\n" +
 	"\x10JOB_STATE_FAILED\x10\x04\x12\x12\n" +
-	"\x0eJOB_STATE_LOST\x10\x052K\n" +
+	"\x0eJOB_STATE_LOST\x10\x05\x12\x16\n" +
+	"\x12JOB_STATE_CANCELED\x10\x062K\n" +
 	"\tHandshake\x12>\n" +
 	"\x05Hello\x12\x19.workfarm.v1.HelloRequest\x1a\x1a.workfarm.v1.HelloResponse2\x94\x01\n" +
 	"\aPairing\x12>\n" +
@@ -1557,11 +1736,13 @@ const file_workfarm_proto_rawDesc = "" +
 	"\tHaveBlobs\x12\x1d.workfarm.v1.HaveBlobsRequest\x1a\x1e.workfarm.v1.HaveBlobsResponse\x12C\n" +
 	"\bPutBlobs\x12\x16.workfarm.v1.BlobChunk\x1a\x1d.workfarm.v1.PutBlobsResponse(\x01\x12K\n" +
 	"\x0eOutputManifest\x12\".workfarm.v1.OutputManifestRequest\x1a\x15.workfarm.v1.Manifest\x12B\n" +
-	"\bGetBlobs\x12\x1c.workfarm.v1.GetBlobsRequest\x1a\x16.workfarm.v1.BlobChunk0\x012\xc4\x01\n" +
+	"\bGetBlobs\x12\x1c.workfarm.v1.GetBlobsRequest\x1a\x16.workfarm.v1.BlobChunk0\x012\xc8\x02\n" +
 	"\x04Jobs\x12A\n" +
 	"\x06Submit\x12\x1a.workfarm.v1.SubmitRequest\x1a\x1b.workfarm.v1.SubmitResponse\x12@\n" +
 	"\x06Attach\x12\x1a.workfarm.v1.AttachRequest\x1a\x18.workfarm.v1.AttachEvent0\x01\x127\n" +
-	"\x03Get\x12\x1a.workfarm.v1.GetJobRequest\x1a\x14.workfarm.v1.JobInfoB0Z.github.com/darchambault/workfarm/internal/wfpbb\x06proto3"
+	"\x03Get\x12\x1a.workfarm.v1.GetJobRequest\x1a\x14.workfarm.v1.JobInfo\x12=\n" +
+	"\x06Cancel\x12\x1d.workfarm.v1.CancelJobRequest\x1a\x14.workfarm.v1.JobInfo\x12C\n" +
+	"\x04List\x12\x1c.workfarm.v1.ListJobsRequest\x1a\x1d.workfarm.v1.ListJobsResponseB0Z.github.com/darchambault/workfarm/internal/wfpbb\x06proto3"
 
 var (
 	file_workfarm_proto_rawDescOnce sync.Once
@@ -1576,7 +1757,7 @@ func file_workfarm_proto_rawDescGZIP() []byte {
 }
 
 var file_workfarm_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_workfarm_proto_msgTypes = make([]protoimpl.MessageInfo, 22)
+var file_workfarm_proto_msgTypes = make([]protoimpl.MessageInfo, 25)
 var file_workfarm_proto_goTypes = []any{
 	(PairState)(0),                // 0: workfarm.v1.PairState
 	(JobState)(0),                 // 1: workfarm.v1.JobState
@@ -1602,6 +1783,9 @@ var file_workfarm_proto_goTypes = []any{
 	(*AttachEvent)(nil),           // 21: workfarm.v1.AttachEvent
 	(*GetJobRequest)(nil),         // 22: workfarm.v1.GetJobRequest
 	(*JobInfo)(nil),               // 23: workfarm.v1.JobInfo
+	(*CancelJobRequest)(nil),      // 24: workfarm.v1.CancelJobRequest
+	(*ListJobsRequest)(nil),       // 25: workfarm.v1.ListJobsRequest
+	(*ListJobsResponse)(nil),      // 26: workfarm.v1.ListJobsResponse
 }
 var file_workfarm_proto_depIdxs = []int32{
 	0,  // 0: workfarm.v1.PairStatusResponse.state:type_name -> workfarm.v1.PairState
@@ -1611,31 +1795,36 @@ var file_workfarm_proto_depIdxs = []int32{
 	1,  // 4: workfarm.v1.JobEnd.state:type_name -> workfarm.v1.JobState
 	20, // 5: workfarm.v1.AttachEvent.end:type_name -> workfarm.v1.JobEnd
 	1,  // 6: workfarm.v1.JobInfo.state:type_name -> workfarm.v1.JobState
-	2,  // 7: workfarm.v1.Handshake.Hello:input_type -> workfarm.v1.HelloRequest
-	4,  // 8: workfarm.v1.Pairing.Request:input_type -> workfarm.v1.PairRequest
-	6,  // 9: workfarm.v1.Pairing.Status:input_type -> workfarm.v1.PairStatusRequest
-	10, // 10: workfarm.v1.Store.HaveBlobs:input_type -> workfarm.v1.HaveBlobsRequest
-	12, // 11: workfarm.v1.Store.PutBlobs:input_type -> workfarm.v1.BlobChunk
-	14, // 12: workfarm.v1.Store.OutputManifest:input_type -> workfarm.v1.OutputManifestRequest
-	15, // 13: workfarm.v1.Store.GetBlobs:input_type -> workfarm.v1.GetBlobsRequest
-	17, // 14: workfarm.v1.Jobs.Submit:input_type -> workfarm.v1.SubmitRequest
-	19, // 15: workfarm.v1.Jobs.Attach:input_type -> workfarm.v1.AttachRequest
-	22, // 16: workfarm.v1.Jobs.Get:input_type -> workfarm.v1.GetJobRequest
-	3,  // 17: workfarm.v1.Handshake.Hello:output_type -> workfarm.v1.HelloResponse
-	5,  // 18: workfarm.v1.Pairing.Request:output_type -> workfarm.v1.PairResponse
-	7,  // 19: workfarm.v1.Pairing.Status:output_type -> workfarm.v1.PairStatusResponse
-	11, // 20: workfarm.v1.Store.HaveBlobs:output_type -> workfarm.v1.HaveBlobsResponse
-	13, // 21: workfarm.v1.Store.PutBlobs:output_type -> workfarm.v1.PutBlobsResponse
-	9,  // 22: workfarm.v1.Store.OutputManifest:output_type -> workfarm.v1.Manifest
-	12, // 23: workfarm.v1.Store.GetBlobs:output_type -> workfarm.v1.BlobChunk
-	18, // 24: workfarm.v1.Jobs.Submit:output_type -> workfarm.v1.SubmitResponse
-	21, // 25: workfarm.v1.Jobs.Attach:output_type -> workfarm.v1.AttachEvent
-	23, // 26: workfarm.v1.Jobs.Get:output_type -> workfarm.v1.JobInfo
-	17, // [17:27] is the sub-list for method output_type
-	7,  // [7:17] is the sub-list for method input_type
-	7,  // [7:7] is the sub-list for extension type_name
-	7,  // [7:7] is the sub-list for extension extendee
-	0,  // [0:7] is the sub-list for field type_name
+	23, // 7: workfarm.v1.ListJobsResponse.jobs:type_name -> workfarm.v1.JobInfo
+	2,  // 8: workfarm.v1.Handshake.Hello:input_type -> workfarm.v1.HelloRequest
+	4,  // 9: workfarm.v1.Pairing.Request:input_type -> workfarm.v1.PairRequest
+	6,  // 10: workfarm.v1.Pairing.Status:input_type -> workfarm.v1.PairStatusRequest
+	10, // 11: workfarm.v1.Store.HaveBlobs:input_type -> workfarm.v1.HaveBlobsRequest
+	12, // 12: workfarm.v1.Store.PutBlobs:input_type -> workfarm.v1.BlobChunk
+	14, // 13: workfarm.v1.Store.OutputManifest:input_type -> workfarm.v1.OutputManifestRequest
+	15, // 14: workfarm.v1.Store.GetBlobs:input_type -> workfarm.v1.GetBlobsRequest
+	17, // 15: workfarm.v1.Jobs.Submit:input_type -> workfarm.v1.SubmitRequest
+	19, // 16: workfarm.v1.Jobs.Attach:input_type -> workfarm.v1.AttachRequest
+	22, // 17: workfarm.v1.Jobs.Get:input_type -> workfarm.v1.GetJobRequest
+	24, // 18: workfarm.v1.Jobs.Cancel:input_type -> workfarm.v1.CancelJobRequest
+	25, // 19: workfarm.v1.Jobs.List:input_type -> workfarm.v1.ListJobsRequest
+	3,  // 20: workfarm.v1.Handshake.Hello:output_type -> workfarm.v1.HelloResponse
+	5,  // 21: workfarm.v1.Pairing.Request:output_type -> workfarm.v1.PairResponse
+	7,  // 22: workfarm.v1.Pairing.Status:output_type -> workfarm.v1.PairStatusResponse
+	11, // 23: workfarm.v1.Store.HaveBlobs:output_type -> workfarm.v1.HaveBlobsResponse
+	13, // 24: workfarm.v1.Store.PutBlobs:output_type -> workfarm.v1.PutBlobsResponse
+	9,  // 25: workfarm.v1.Store.OutputManifest:output_type -> workfarm.v1.Manifest
+	12, // 26: workfarm.v1.Store.GetBlobs:output_type -> workfarm.v1.BlobChunk
+	18, // 27: workfarm.v1.Jobs.Submit:output_type -> workfarm.v1.SubmitResponse
+	21, // 28: workfarm.v1.Jobs.Attach:output_type -> workfarm.v1.AttachEvent
+	23, // 29: workfarm.v1.Jobs.Get:output_type -> workfarm.v1.JobInfo
+	23, // 30: workfarm.v1.Jobs.Cancel:output_type -> workfarm.v1.JobInfo
+	26, // 31: workfarm.v1.Jobs.List:output_type -> workfarm.v1.ListJobsResponse
+	20, // [20:32] is the sub-list for method output_type
+	8,  // [8:20] is the sub-list for method input_type
+	8,  // [8:8] is the sub-list for extension type_name
+	8,  // [8:8] is the sub-list for extension extendee
+	0,  // [0:8] is the sub-list for field type_name
 }
 
 func init() { file_workfarm_proto_init() }
@@ -1653,7 +1842,7 @@ func file_workfarm_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_workfarm_proto_rawDesc), len(file_workfarm_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   22,
+			NumMessages:   25,
 			NumExtensions: 0,
 			NumServices:   4,
 		},

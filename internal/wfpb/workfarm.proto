@@ -129,6 +129,12 @@ service Jobs {
   // Replays the job's log from the start, then follows it until the job ends.
   rpc Attach(AttachRequest) returns (stream AttachEvent);
   rpc Get(GetJobRequest) returns (JobInfo);
+  // Stops a queued or running job: its workgate process and everything
+  // under it end, and a queued job leaves the queue. Returns once the job
+  // has ended, or after a few seconds with its current state.
+  rpc Cancel(CancelJobRequest) returns (JobInfo);
+  // The calling controller's jobs on this worker, newest first.
+  rpc List(ListJobsRequest) returns (ListJobsResponse);
 }
 
 message SourceIdentity {
@@ -154,6 +160,7 @@ message SubmitResponse {
 
 message AttachRequest {
   string job_id = 1;
+  bool no_follow = 2;       // send the log so far, then stop
 }
 
 message JobEnd {
@@ -176,6 +183,7 @@ enum JobState {
   JOB_STATE_FINISHED = 3;   // the command ran; exit_code is its exit code
   JOB_STATE_FAILED = 4;     // ended before or around the command; see reason
   JOB_STATE_LOST = 5;       // the daemon stopped while the job ran
+  JOB_STATE_CANCELED = 6;   // stopped by workfarm cancel
 }
 
 message GetJobRequest {
@@ -193,4 +201,19 @@ message JobInfo {
   int64 started_unix = 8;
   int64 ended_unix = 9;
   repeated string command = 10;
+  string source_path = 11;  // the controller's project folder
+  string branch = 12;
+  string commit = 13;
+}
+
+message CancelJobRequest {
+  string job_id = 1;
+}
+
+message ListJobsRequest {
+  int32 limit = 1;          // 0: the 50 newest
+}
+
+message ListJobsResponse {
+  repeated JobInfo jobs = 1;
 }

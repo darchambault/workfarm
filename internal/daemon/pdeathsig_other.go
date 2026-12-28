@@ -2,6 +2,13 @@
 
 package daemon
 
-import "os/exec"
+import (
+	"os/exec"
+	"syscall"
+)
 
-func setPdeathsig(cmd *exec.Cmd) {}
+// setPdeathsig gives workgate a process group of its own so that cancel can
+// end the command under it too.
+func setPdeathsig(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+}

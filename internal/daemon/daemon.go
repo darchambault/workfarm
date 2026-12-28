@@ -9,7 +9,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"github.com/darchambault/workfarm/internal/awake"
 	"io"
 	"log"
 	"net"
@@ -26,6 +25,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/darchambault/workfarm/internal/awake"
 	"github.com/darchambault/workfarm/internal/fsutil"
 	"github.com/darchambault/workfarm/internal/identity"
 	"github.com/darchambault/workfarm/internal/jobs"
@@ -60,7 +60,24 @@ type Daemon struct {
 	hostName string
 
 	mu      sync.Mutex
-	running map[string]bool // job id -> its workgate process is alive
+	running map[string]*proc // job id -> its live workgate process
+}
+
+// proc is a job's live workgate process.
+type proc struct {
+	cmd   *exec.Cmd
+	guard *childGuard // nil if the Job Object could not be set up
+	ended chan struct{}
+}
+
+// kill ends workgate and, through the guard, everything under it.
+func (p *proc) kill() error {
+	if p.guard != nil {
+		if err := p.guard.kill(); err == nil {
+			return nil
+		}
+	}
+	return p.cmd.Process.Kill()
 }
 
 // New loads (or creates) the daemon's identity and folders.
@@ -79,7 +96,7 @@ func New(cfg Config) (*Daemon, error) {
 		trust:    trust.Daemon{Dir: cfg.Home},
 		blobs:    store.Store{Dir: filepath.Join(cfg.Home, "store")},
 		hostName: host,
-		running:  map[string]bool{},
+		running:  map[string]*proc{},
 	}
 	d.blobs.CleanTemp()
 	d.recover()
@@ -110,6 +127,8 @@ func (d *Daemon) recover() {
 		if r, ok := dir.ReadResult(); ok {
 			// exec finished; only the daemon's own bookkeeping was missed.
 			end = endFromResult(r)
+		} else if c, ok := dir.ReadCancel(); ok {
+			end = canceledEnd(dir, c)
 		}
 		dir.WriteEnd(end)
 		if f, err := os.OpenFile(dir.LogPath(), os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o644); err == nil {
@@ -119,6 +138,15 @@ func (d *Daemon) recover() {
 			f.Close()
 		}
 	}
+}
+
+func canceledEnd(dir jobs.Dir, c jobs.Cancel) jobs.End {
+	when := "queued"
+	if _, ok := dir.ReadStarted(); ok {
+		when = "running"
+	}
+	return jobs.End{State: wfpb.JobState_JOB_STATE_CANCELED, ExitCode: -1, At: time.Now().UTC(),
+		Reason: fmt.Sprintf("canceled from %s while %s", c.By, when)}
 }
 
 func endFromResult(r jobs.Result) jobs.End {
@@ -510,12 +538,13 @@ func (d *Daemon) start(job *jobs.Job, dir jobs.Dir, workgate string) error {
 		logf.Close()
 		return err
 	}
-	guard, gerr := newChildGuard(cmd.Process.Pid)
+	guard, gerr := newChildGuard(cmd.Process)
 	if gerr != nil {
 		d.cfg.Log.Printf("job %s: could not tie workgate to the daemon's lifetime: %v", job.ID, gerr)
 	}
+	p := &proc{cmd: cmd, guard: guard, ended: make(chan struct{})}
 	d.mu.Lock()
-	d.running[job.ID] = true
+	d.running[job.ID] = p
 	d.mu.Unlock()
 	release := awake.Hold()
 	go func() {
@@ -534,6 +563,9 @@ func (d *Daemon) start(job *jobs.Job, dir jobs.Dir, workgate string) error {
 		end := jobs.End{At: time.Now().UTC()}
 		if r, ok := dir.ReadResult(); ok {
 			end = endFromResult(r)
+		} else if c, ok := dir.ReadCancel(); ok {
+			end = canceledEnd(dir, c)
+			fmt.Fprintf(logf, "[workfarm] %s\n", end.Reason)
 		} else if _, started := dir.ReadStarted(); started {
 			end.State, end.ExitCode = wfpb.JobState_JOB_STATE_FAILED, code
 			end.Reason = fmt.Sprintf("workfarm exec ended without a result (exit %d)", code)
@@ -551,6 +583,7 @@ func (d *Daemon) start(job *jobs.Job, dir jobs.Dir, workgate string) error {
 		d.mu.Lock()
 		delete(d.running, job.ID)
 		d.mu.Unlock()
+		close(p.ended)
 		d.cfg.Log.Printf("job %s ended: %s, exit %d", job.ID, end.State, end.ExitCode)
 	}()
 	return nil
@@ -580,6 +613,9 @@ func (d *Daemon) info(dir jobs.Dir, job *jobs.Job) *wfpb.JobInfo {
 		WorkSlug:    job.WorkSlug,
 		CreatedUnix: job.Created.Unix(),
 		Command:     job.Command,
+		SourcePath:  job.SourcePath,
+		Branch:      job.Branch,
+		Commit:      job.Commit,
 	}
 	if s, ok := dir.ReadStarted(); ok {
 		in.State = wfpb.JobState_JOB_STATE_RUNNING
@@ -599,8 +635,72 @@ func (j *jobsSvc) Get(ctx context.Context, req *wfpb.GetJobRequest) (*wfpb.JobIn
 	return j.d.info(dir, job), nil
 }
 
+// Cancel stops a queued or running job and waits for it to end.
+func (j *jobsSvc) Cancel(ctx context.Context, req *wfpb.CancelJobRequest) (*wfpb.JobInfo, error) {
+	d := j.d
+	dir, job, err := d.ownJob(ctx, req.JobId)
+	if err != nil {
+		return nil, err
+	}
+	if _, ended := dir.ReadEnd(); ended {
+		return d.info(dir, job), nil
+	}
+	d.mu.Lock()
+	p := d.running[job.ID]
+	d.mu.Unlock()
+	if p == nil {
+		// Between its end and the end record; it is ending anyway.
+		return d.info(dir, job), nil
+	}
+	by := job.ControllerHost
+	if by == "" {
+		by = identity.Short(job.ControllerID)
+	}
+	if err := dir.WriteCancel(jobs.Cancel{By: by, At: time.Now().UTC()}); err != nil {
+		return nil, status.Errorf(codes.Internal, "record the cancel: %v", err)
+	}
+	d.cfg.Log.Printf("job %s: canceled from %s", job.ID, by)
+	if err := p.kill(); err != nil {
+		d.cfg.Log.Printf("job %s: stop workgate: %v", job.ID, err)
+	}
+	select {
+	case <-p.ended:
+	case <-time.After(10 * time.Second):
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return d.info(dir, job), nil
+}
+
+// List returns the caller's jobs, newest first.
+func (j *jobsSvc) List(ctx context.Context, req *wfpb.ListJobsRequest) (*wfpb.ListJobsResponse, error) {
+	d := j.d
+	cid := peerID(ctx)
+	limit := int(req.Limit)
+	if limit <= 0 {
+		limit = 50
+	}
+	entries, _ := os.ReadDir(d.jobsDir())
+	resp := &wfpb.ListJobsResponse{}
+	// Job ids start with their creation time, so name order is age order.
+	for i := len(entries) - 1; i >= 0 && len(resp.Jobs) < limit; i-- {
+		e := entries[i]
+		if !e.IsDir() || !jobs.ValidID(e.Name()) {
+			continue
+		}
+		dir := d.jobDir(e.Name())
+		job, err := dir.ReadJob()
+		if err != nil || !strings.EqualFold(job.ControllerID, cid) {
+			continue
+		}
+		resp.Jobs = append(resp.Jobs, d.info(dir, job))
+	}
+	return resp, nil
+}
+
 // Attach replays the log from the start, then follows it until the job has
-// ended and every byte has been sent.
+// ended and every byte has been sent. With no_follow it stops after the log
+// so far, sending the end only if the job has ended.
 func (j *jobsSvc) Attach(req *wfpb.AttachRequest, stream wfpb.Jobs_AttachServer) error {
 	dir, _, err := j.d.ownJob(stream.Context(), req.JobId)
 	if err != nil {
@@ -639,6 +739,9 @@ func (j *jobsSvc) Attach(req *wfpb.AttachRequest, stream wfpb.Jobs_AttachServer)
 		if ended {
 			return stream.Send(&wfpb.AttachEvent{Event: &wfpb.AttachEvent_End{End: &wfpb.JobEnd{
 				State: end.State, ExitCode: int32(end.ExitCode), Reason: end.Reason}}})
+		}
+		if req.NoFollow {
+			return nil
 		}
 		select {
 		case <-stream.Context().Done():

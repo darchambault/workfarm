@@ -496,6 +496,8 @@ const (
 	Jobs_Submit_FullMethodName = "/workfarm.v1.Jobs/Submit"
 	Jobs_Attach_FullMethodName = "/workfarm.v1.Jobs/Attach"
 	Jobs_Get_FullMethodName    = "/workfarm.v1.Jobs/Get"
+	Jobs_Cancel_FullMethodName = "/workfarm.v1.Jobs/Cancel"
+	Jobs_List_FullMethodName   = "/workfarm.v1.Jobs/List"
 )
 
 // JobsClient is the client API for Jobs service.
@@ -506,6 +508,12 @@ type JobsClient interface {
 	// Replays the job's log from the start, then follows it until the job ends.
 	Attach(ctx context.Context, in *AttachRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[AttachEvent], error)
 	Get(ctx context.Context, in *GetJobRequest, opts ...grpc.CallOption) (*JobInfo, error)
+	// Stops a queued or running job: its workgate process and everything
+	// under it end, and a queued job leaves the queue. Returns once the job
+	// has ended, or after a few seconds with its current state.
+	Cancel(ctx context.Context, in *CancelJobRequest, opts ...grpc.CallOption) (*JobInfo, error)
+	// The calling controller's jobs on this worker, newest first.
+	List(ctx context.Context, in *ListJobsRequest, opts ...grpc.CallOption) (*ListJobsResponse, error)
 }
 
 type jobsClient struct {
@@ -555,6 +563,26 @@ func (c *jobsClient) Get(ctx context.Context, in *GetJobRequest, opts ...grpc.Ca
 	return out, nil
 }
 
+func (c *jobsClient) Cancel(ctx context.Context, in *CancelJobRequest, opts ...grpc.CallOption) (*JobInfo, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(JobInfo)
+	err := c.cc.Invoke(ctx, Jobs_Cancel_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *jobsClient) List(ctx context.Context, in *ListJobsRequest, opts ...grpc.CallOption) (*ListJobsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListJobsResponse)
+	err := c.cc.Invoke(ctx, Jobs_List_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // JobsServer is the server API for Jobs service.
 // All implementations must embed UnimplementedJobsServer
 // for forward compatibility.
@@ -563,6 +591,12 @@ type JobsServer interface {
 	// Replays the job's log from the start, then follows it until the job ends.
 	Attach(*AttachRequest, grpc.ServerStreamingServer[AttachEvent]) error
 	Get(context.Context, *GetJobRequest) (*JobInfo, error)
+	// Stops a queued or running job: its workgate process and everything
+	// under it end, and a queued job leaves the queue. Returns once the job
+	// has ended, or after a few seconds with its current state.
+	Cancel(context.Context, *CancelJobRequest) (*JobInfo, error)
+	// The calling controller's jobs on this worker, newest first.
+	List(context.Context, *ListJobsRequest) (*ListJobsResponse, error)
 	mustEmbedUnimplementedJobsServer()
 }
 
@@ -581,6 +615,12 @@ func (UnimplementedJobsServer) Attach(*AttachRequest, grpc.ServerStreamingServer
 }
 func (UnimplementedJobsServer) Get(context.Context, *GetJobRequest) (*JobInfo, error) {
 	return nil, status.Error(codes.Unimplemented, "method Get not implemented")
+}
+func (UnimplementedJobsServer) Cancel(context.Context, *CancelJobRequest) (*JobInfo, error) {
+	return nil, status.Error(codes.Unimplemented, "method Cancel not implemented")
+}
+func (UnimplementedJobsServer) List(context.Context, *ListJobsRequest) (*ListJobsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method List not implemented")
 }
 func (UnimplementedJobsServer) mustEmbedUnimplementedJobsServer() {}
 func (UnimplementedJobsServer) testEmbeddedByValue()              {}
@@ -650,6 +690,42 @@ func _Jobs_Get_Handler(srv interface{}, ctx context.Context, dec func(interface{
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Jobs_Cancel_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CancelJobRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(JobsServer).Cancel(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Jobs_Cancel_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(JobsServer).Cancel(ctx, req.(*CancelJobRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Jobs_List_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListJobsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(JobsServer).List(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Jobs_List_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(JobsServer).List(ctx, req.(*ListJobsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // Jobs_ServiceDesc is the grpc.ServiceDesc for Jobs service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -664,6 +740,14 @@ var Jobs_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Get",
 			Handler:    _Jobs_Get_Handler,
+		},
+		{
+			MethodName: "Cancel",
+			Handler:    _Jobs_Cancel_Handler,
+		},
+		{
+			MethodName: "List",
+			Handler:    _Jobs_List_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{
