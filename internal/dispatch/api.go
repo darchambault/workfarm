@@ -1,0 +1,338 @@
+package dispatch
+
+import (
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"sync"
+	"time"
+)
+
+// API is the dispatcher's local HTTP interface, shared by the commands and
+// the dashboard. Serve it on a loopback address only.
+//
+// A command authenticates with the token, which it reads from a file only the
+// user can read. A browser gets in with a one-time key the command asked for,
+// traded for a session cookie. Any website open in the user's browser can
+// send requests to a loopback port, so the Host and Origin headers are
+// checked too, and a browser session can never submit a new command.
+type API struct {
+	d     *Dispatcher
+	token string
+	mux   *http.ServeMux
+	now   func() time.Time
+
+	mu       sync.Mutex
+	keys     map[string]time.Time // one-time keys and when they expire
+	sessions map[string]time.Time
+}
+
+const (
+	keyLife       = time.Minute
+	sessionLife   = 12 * time.Hour
+	sessionCookie = "workfarm_session"
+	maxBody       = 1 << 20
+)
+
+// Who made a change, as the change log records it.
+const (
+	FromCommand   = "command"
+	FromDashboard = "dashboard"
+)
+
+type source struct {
+	http.ResponseWriter
+	from string
+}
+
+// NewAPI serves d to whoever has token, which must not be empty.
+func NewAPI(d *Dispatcher, token string) (*API, error) {
+	if len(token) < 32 {
+		return nil, errors.New("the API token is too short")
+	}
+	a := &API{d: d, token: token, mux: http.NewServeMux(), now: time.Now,
+		keys: map[string]time.Time{}, sessions: map[string]time.Time{}}
+	a.mux.HandleFunc("GET /api/state", func(w http.ResponseWriter, r *http.Request) { reply(w, d.Snapshot()) })
+	a.mux.HandleFunc("GET /api/events", a.events)
+	a.mux.HandleFunc("GET /api/history", func(w http.ResponseWriter, r *http.Request) {
+		jobs, err := d.History(limit(r))
+		answer(w, jobs, err)
+	})
+	a.mux.HandleFunc("GET /api/changes", func(w http.ResponseWriter, r *http.Request) {
+		cs, err := d.Changes(limit(r))
+		answer(w, cs, err)
+	})
+	a.mux.HandleFunc("GET /api/jobs/{id}", func(w http.ResponseWriter, r *http.Request) {
+		j, err := d.Job(r.PathValue("id"))
+		answer(w, j, err)
+	})
+	a.mux.HandleFunc("POST /api/jobs", a.submit)
+	a.mux.HandleFunc("POST /api/jobs/{id}/rerun", a.rerun)
+	a.mux.HandleFunc("POST /api/jobs/{id}/cancel", a.act("cancel", func(id string, _ body) (string, error) {
+		return "", d.Cancel(id)
+	}))
+	a.mux.HandleFunc("POST /api/jobs/{id}/priority", a.act("priority", func(id string, b body) (string, error) {
+		return strconv.Itoa(b.Priority), d.SetPriority(id, b.Priority)
+	}))
+	a.mux.HandleFunc("POST /api/jobs/{id}/pin", a.act("pin", func(id string, b body) (string, error) {
+		return b.Runner, d.Pin(id, b.Runner)
+	}))
+	a.mux.HandleFunc("POST /api/runners/{id}/pause", a.act("pause", func(name string, b body) (string, error) {
+		return strconv.FormatBool(b.Paused), d.Pause(name, b.Paused)
+	}))
+	a.mux.HandleFunc("POST /api/key", a.newKey)
+	return a, nil
+}
+
+// ServeHTTP checks who is asking before anything else happens.
+func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if !loopbackHost(r.Host) || !sameOrigin(r) {
+		http.Error(w, "refused", http.StatusForbidden)
+		return
+	}
+	h := w.Header()
+	h.Set("Cache-Control", "no-store")
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("X-Frame-Options", "DENY")
+	h.Set("Referrer-Policy", "no-referrer")
+	if r.Method == http.MethodGet && r.URL.Path == "/open" {
+		a.open(w, r)
+		return
+	}
+	from := a.who(r)
+	if from == "" {
+		http.Error(w, "open the dashboard with `workfarm ui`", http.StatusUnauthorized)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxBody)
+	a.mux.ServeHTTP(source{w, from}, r)
+}
+
+// Flush lets the event stream through the wrapper.
+func (s source) Flush() {
+	if f, ok := s.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func from(w http.ResponseWriter) string {
+	s, _ := w.(source)
+	return s.from
+}
+
+// loopbackHost guards against a website whose name was pointed at 127.0.0.1.
+func loopbackHost(host string) bool {
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	return host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]"
+}
+
+func sameOrigin(r *http.Request) bool {
+	o := r.Header.Get("Origin")
+	if o == "" {
+		return true
+	}
+	u, err := url.Parse(o)
+	return err == nil && u.Scheme == "http" && u.Host == r.Host
+}
+
+func (a *API) who(r *http.Request) string {
+	want := "Bearer " + a.token
+	if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte(want)) == 1 {
+		return FromCommand
+	}
+	c, err := r.Cookie(sessionCookie)
+	if err != nil {
+		return ""
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if until, ok := a.sessions[c.Value]; ok && a.now().Before(until) {
+		return FromDashboard
+	}
+	return ""
+}
+
+func (a *API) newKey(w http.ResponseWriter, r *http.Request) {
+	if from(w) != FromCommand {
+		http.Error(w, "only a command can ask for a key", http.StatusForbidden)
+		return
+	}
+	k := secret()
+	a.mu.Lock()
+	expire(a.keys, a.now())
+	a.keys[k] = a.now().Add(keyLife)
+	a.mu.Unlock()
+	reply(w, map[string]string{"key": k})
+}
+
+// open trades a one-time key for a session.
+func (a *API) open(w http.ResponseWriter, r *http.Request) {
+	k := r.URL.Query().Get("key")
+	a.mu.Lock()
+	until, ok := a.keys[k]
+	delete(a.keys, k)
+	ok = ok && a.now().Before(until)
+	s := secret()
+	if ok {
+		expire(a.sessions, a.now())
+		a.sessions[s] = a.now().Add(sessionLife)
+	}
+	a.mu.Unlock()
+	if !ok {
+		http.Error(w, "this link was already used or has expired: run `workfarm ui` again", http.StatusUnauthorized)
+		return
+	}
+	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: s, Path: "/", HttpOnly: true,
+		SameSite: http.SameSiteStrictMode, MaxAge: int(sessionLife.Seconds())})
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+func expire(m map[string]time.Time, now time.Time) {
+	for k, until := range m {
+		if !now.Before(until) {
+			delete(m, k)
+		}
+	}
+}
+
+func secret() string {
+	var b [32]byte
+	rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+func (a *API) submit(w http.ResponseWriter, r *http.Request) {
+	if from(w) != FromCommand {
+		http.Error(w, "the dashboard cannot submit new commands", http.StatusForbidden)
+		return
+	}
+	var s Spec
+	if !read(w, r, &s) {
+		return
+	}
+	j, err := a.d.Submit(s)
+	answer(w, j, err)
+}
+
+// rerun submits an ended job again, as it was.
+func (a *API) rerun(w http.ResponseWriter, r *http.Request) {
+	old, err := a.d.Job(r.PathValue("id"))
+	if err == nil && !old.State.Ended() {
+		err = errors.New("the job has not ended")
+	}
+	if err != nil {
+		answer(w, nil, err)
+		return
+	}
+	j, err := a.d.Submit(old.Spec)
+	if err == nil {
+		err = a.d.note(from(w), "rerun", old.ID, j.ID)
+	}
+	answer(w, j, err)
+}
+
+type body struct {
+	Priority int    `json:"priority"`
+	Runner   string `json:"runner"`
+	Paused   bool   `json:"paused"`
+}
+
+// act runs a manual change and records it.
+func (a *API) act(action string, f func(target string, b body) (detail string, err error)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var b body
+		if !read(w, r, &b) {
+			return
+		}
+		target := r.PathValue("id")
+		detail, err := f(target, b)
+		if err == nil {
+			err = a.d.note(from(w), action, target, detail)
+		}
+		answer(w, map[string]bool{"ok": true}, err)
+	}
+}
+
+// events streams the live state: once at the start, then at every change.
+func (a *API) events(w http.ResponseWriter, r *http.Request) {
+	f, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "cannot stream", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	alive := time.NewTicker(20 * time.Second)
+	defer alive.Stop()
+	for {
+		changed := a.d.Changed()
+		data, err := json.Marshal(a.d.Snapshot())
+		if err != nil {
+			return
+		}
+		if _, err := fmt.Fprintf(w, "event: state\ndata: %s\n\n", data); err != nil {
+			return
+		}
+		f.Flush()
+		for waiting := true; waiting; {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-changed:
+				waiting = false
+			case <-alive.C:
+				if _, err := io.WriteString(w, ": still here\n\n"); err != nil {
+					return
+				}
+				f.Flush()
+			}
+		}
+	}
+}
+
+func limit(r *http.Request) int {
+	n, err := strconv.Atoi(r.URL.Query().Get("limit"))
+	if err != nil || n < 1 {
+		return 50
+	}
+	return min(n, 500)
+}
+
+func read(w http.ResponseWriter, r *http.Request, v any) bool {
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil && !errors.Is(err, io.EOF) {
+		http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
+		return false
+	}
+	return true
+}
+
+func reply(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(v)
+}
+
+func answer(w http.ResponseWriter, v any, err error) {
+	switch {
+	case err == nil:
+		reply(w, v)
+	case errors.Is(err, ErrNoJob), errors.Is(err, ErrNoRunner):
+		http.Error(w, err.Error(), http.StatusNotFound)
+	case errors.Is(err, ErrStarted):
+		http.Error(w, err.Error(), http.StatusConflict)
+	case errors.Is(err, errSave):
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+	default:
+		http.Error(w, err.Error(), http.StatusBadRequest)
+	}
+}

@@ -3,11 +3,11 @@ package dispatch
 import (
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
+	"time"
 
 	_ "modernc.org/sqlite"
 )
@@ -29,6 +29,14 @@ CREATE INDEX IF NOT EXISTS jobs_live ON jobs (live, ended);
 CREATE TABLE IF NOT EXISTS runners (
   name   TEXT PRIMARY KEY,
   paused INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS changes (
+  id      INTEGER PRIMARY KEY,
+  at      INTEGER NOT NULL, -- unix milliseconds
+  source  TEXT NOT NULL,
+  action  TEXT NOT NULL,
+  target  TEXT NOT NULL,
+  detail  TEXT NOT NULL
 );`
 
 func openStore(path string) (*store, error) {
@@ -114,7 +122,7 @@ func (s *store) job(id string) (Job, error) {
 		return Job{}, err
 	}
 	if len(list) == 0 {
-		return Job{}, errors.New("no such job: " + id)
+		return Job{}, fmt.Errorf("%w: %s", ErrNoJob, id)
 	}
 	return list[0], nil
 }
@@ -129,7 +137,7 @@ func (s *store) query(q string, args ...any) ([]Job, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []Job
+	out := []Job{}
 	for rows.Next() {
 		var rec string
 		var j Job
@@ -140,6 +148,31 @@ func (s *store) query(q string, args ...any) ([]Job, error) {
 			return nil, fmt.Errorf("a saved job is unreadable: %w", err)
 		}
 		out = append(out, j)
+	}
+	return out, rows.Err()
+}
+
+func (s *store) note(c Change) error {
+	_, err := s.db.Exec(`INSERT INTO changes (at, source, action, target, detail) VALUES (?, ?, ?, ?, ?)`,
+		c.At.UnixMilli(), c.From, c.Action, c.Target, c.Detail)
+	return err
+}
+
+func (s *store) changes(limit int) ([]Change, error) {
+	rows, err := s.db.Query(`SELECT at, source, action, target, detail FROM changes ORDER BY id DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Change{}
+	for rows.Next() {
+		var c Change
+		var at int64
+		if err := rows.Scan(&at, &c.From, &c.Action, &c.Target, &c.Detail); err != nil {
+			return nil, err
+		}
+		c.At = time.UnixMilli(at).UTC()
+		out = append(out, c)
 	}
 	return out, rows.Err()
 }

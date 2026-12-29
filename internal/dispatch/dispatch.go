@@ -150,9 +150,10 @@ func LeastBusy(_ Job, names []string, held map[string]int) string {
 }
 
 var (
-	ErrNoJob    = errors.New("no such live job")
+	ErrNoJob    = errors.New("no such job")
 	ErrNoRunner = errors.New("no such runner")
 	ErrStarted  = errors.New("the job has already been handed to a runner")
+	errSave     = errors.New("saving the queue")
 )
 
 // Dispatcher owns the queue and the locks. It is safe for concurrent use.
@@ -244,7 +245,7 @@ func (e *edit) runner(d *Dispatcher, name string) *Runner {
 func (d *Dispatcher) commit(e *edit) error {
 	d.place(e)
 	if err := d.store.save(e.jobs, e.runners); err != nil {
-		return fmt.Errorf("saving the queue: %w", err)
+		return fmt.Errorf("%w: %w", errSave, err)
 	}
 	for id, j := range e.jobs {
 		if j.State.Ended() {
@@ -597,6 +598,29 @@ func (d *Dispatcher) History(limit int) ([]Job, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.store.history(limit)
+}
+
+// Change is one manual change, kept so that a surprising placement can be
+// traced to whoever asked for it.
+type Change struct {
+	At     time.Time `json:"at"`
+	From   string    `json:"from"` // FromCommand or FromDashboard
+	Action string    `json:"action"`
+	Target string    `json:"target"` // a job id or a runner
+	Detail string    `json:"detail,omitempty"`
+}
+
+// Changes returns the latest manual changes, newest first.
+func (d *Dispatcher) Changes(limit int) ([]Change, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.store.changes(limit)
+}
+
+func (d *Dispatcher) note(from, action, target, detail string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.store.note(Change{At: d.now().UTC(), From: from, Action: action, Target: target, Detail: detail})
 }
 
 func checkPriority(n int) error {
