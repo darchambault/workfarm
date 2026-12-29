@@ -28,7 +28,8 @@ CREATE TABLE IF NOT EXISTS jobs (
 CREATE INDEX IF NOT EXISTS jobs_live ON jobs (live, ended);
 CREATE TABLE IF NOT EXISTS runners (
   name   TEXT PRIMARY KEY,
-  paused INTEGER NOT NULL
+  paused INTEGER NOT NULL,
+  specs  TEXT NOT NULL -- the Specs as JSON
 );
 CREATE TABLE IF NOT EXISTS changes (
   id      INTEGER PRIMARY KEY,
@@ -71,15 +72,19 @@ func (s *store) load() (jobs map[string]*Job, runners map[string]*Runner, seq in
 	if err := s.db.QueryRow(`SELECT IFNULL(MAX(seq), 0) FROM jobs`).Scan(&seq); err != nil {
 		return nil, nil, 0, err
 	}
-	rows, err := s.db.Query(`SELECT name, paused FROM runners`)
+	rows, err := s.db.Query(`SELECT name, paused, specs FROM runners`)
 	if err != nil {
 		return nil, nil, 0, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var r Runner
-		if err := rows.Scan(&r.Name, &r.Paused); err != nil {
+		var specs string
+		if err := rows.Scan(&r.Name, &r.Paused, &specs); err != nil {
 			return nil, nil, 0, err
+		}
+		if err := json.Unmarshal([]byte(specs), &r.Specs); err != nil {
+			return nil, nil, 0, fmt.Errorf("the saved specs of %s are unreadable: %w", r.Name, err)
 		}
 		runners[r.Name] = &r
 	}
@@ -108,8 +113,13 @@ func (s *store) save(jobs map[string]*Job, runners map[string]*Runner) error {
 		}
 	}
 	for _, r := range runners {
-		if _, err := tx.Exec(`INSERT INTO runners (name, paused) VALUES (?, ?)
-			ON CONFLICT (name) DO UPDATE SET paused = excluded.paused`, r.Name, r.Paused); err != nil {
+		specs, err := json.Marshal(r.Specs)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO runners (name, paused, specs) VALUES (?, ?, ?)
+			ON CONFLICT (name) DO UPDATE SET paused = excluded.paused, specs = excluded.specs`,
+			r.Name, r.Paused, string(specs)); err != nil {
 			return err
 		}
 	}

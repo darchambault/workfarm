@@ -1,6 +1,6 @@
 //go:build windows
 
-package daemon
+package procguard
 
 import (
 	"os"
@@ -11,21 +11,21 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// childGuard puts a job's workgate process in a Job Object with
+// Guard puts a job's workgate process in a Job Object with
 // KILL_ON_JOB_CLOSE, so that if the daemon dies, even by a hard kill, the
 // OS ends workgate, which in turn ends the command, and workgate's stale
 // cleanup frees the resources.
-type childGuard struct {
+type Guard struct {
 	handle windows.Handle
 	once   sync.Once
 }
 
-func setupChild(cmd *exec.Cmd) {
+func Setup(cmd *exec.Cmd) {
 	// No console window for workgate when the daemon runs without one.
 	cmd.SysProcAttr = &windows.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
 }
 
-func newChildGuard(proc *os.Process) (*childGuard, error) {
+func New(proc *os.Process) (*Guard, error) {
 	pid := proc.Pid
 	h, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
@@ -51,12 +51,12 @@ func newChildGuard(proc *os.Process) (*childGuard, error) {
 		windows.CloseHandle(h)
 		return nil, err
 	}
-	return &childGuard{handle: h}, nil
+	return &Guard{handle: h}, nil
 }
 
-// kill ends workgate and every process under it, the command included:
+// Kill ends workgate and every process under it, the command included:
 // they all belong to the Job Object.
-func (g *childGuard) kill() error { return windows.TerminateJobObject(g.handle, 1) }
+func (g *Guard) Kill() error { return windows.TerminateJobObject(g.handle, 1) }
 
-// close releases the handle once workgate has exited.
-func (g *childGuard) close() { g.once.Do(func() { windows.CloseHandle(g.handle) }) }
+// Close releases the handle once workgate has exited.
+func (g *Guard) Close() { g.once.Do(func() { windows.CloseHandle(g.handle) }) }

@@ -93,9 +93,14 @@ func newRig(t *testing.T) *rig {
 // startDaemon runs a daemon on loopback with its data under workerRoot.
 func startDaemon(t *testing.T, workerRoot string) (string, trust.Daemon) {
 	t.Helper()
+	return startDaemonWith(t, workerRoot, bin.workgate)
+}
+
+func startDaemonWith(t *testing.T, workerRoot, workgate string) (string, trust.Daemon) {
+	t.Helper()
 	d, err := daemon.New(daemon.Config{
 		Home: home.Daemon(workerRoot), RootHome: workerRoot,
-		Workgate: bin.workgate, Exe: bin.workfarm,
+		Workgate: workgate, Exe: bin.workfarm,
 		Log: log.New(io.Discard, "", 0), NoAnnounce: true,
 	})
 	if err != nil {

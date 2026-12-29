@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/darchambault/workfarm/internal/discovery"
+	"github.com/darchambault/workfarm/internal/procguard"
 	"github.com/darchambault/workfarm/internal/sysinfo"
 	"github.com/darchambault/workfarm/internal/tooling"
 	"github.com/darchambault/workfarm/internal/version"
@@ -51,7 +52,7 @@ func (q *queueReader) read(workgate string) *queueDoc {
 		return nil
 	}
 	cmd := exec.Command(workgate, "status", "--json")
-	setupChild(cmd)
+	procguard.Setup(cmd)
 	out, err := cmd.Output()
 	if err != nil {
 		return nil

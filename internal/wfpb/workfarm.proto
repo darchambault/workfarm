@@ -213,6 +213,11 @@ message SubmitRequest {
   repeated string command = 2;
   SourceIdentity source = 3;
   repeated string pulls = 4; // extra pull paths on top of the allow entry's
+  // Set by a dispatcher, which has already queued the job and taken its locks
+  // (protocol 2). The worker runs the job at once, under this id, and answers
+  // a repeat of the same attempt as if it were the first.
+  string job_id = 5;
+  int32 attempt = 6;
 }
 
 message SubmitResponse {
@@ -267,6 +272,7 @@ message JobInfo {
   string source_path = 11;  // the controller's project folder
   string branch = 12;
   string commit = 13;
+  int32 attempt = 14;       // of a job a dispatcher handed over; else 0
 }
 
 message CancelJobRequest {
@@ -275,6 +281,10 @@ message CancelJobRequest {
 
 message ListJobsRequest {
   int32 limit = 1;          // 0: the 50 newest
+  // Protocol 2: instead of the newest jobs, list the jobs a dispatcher handed
+  // over that have not ended, and these ones whether or not they have.
+  bool handed_over = 2;
+  repeated string job_ids = 3;
 }
 
 message ListJobsResponse {

@@ -2,7 +2,7 @@
 // it sees, writes out/artifact.txt, counts its runs in cache/count.txt
 // (a preserve folder), then acts on its other arguments in order:
 // mutate=<file> rewrites a file, sleep=<duration> prints a line before and
-// after sleeping, touch=<path> creates a file. It exits with the code given
+// after sleeping, touch=<path> creates a file, env=<name> prints a variable. It exits with the code given
 // as its first argument.
 package main
 
@@ -46,6 +46,9 @@ func main() {
 			fmt.Println("before sleep")
 			time.Sleep(d)
 			fmt.Println("after sleep")
+		}
+		if rest, ok := strings.CutPrefix(a, "env="); ok {
+			fmt.Println("env:", os.Getenv(rest))
 		}
 		if rest, ok := strings.CutPrefix(a, "touch="); ok {
 			os.WriteFile(rest, nil, 0o644)

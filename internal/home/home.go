@@ -26,3 +26,11 @@ func Controller(root string) string { return filepath.Join(root, "controller") }
 // Daemon is the daemon's folder under root: its identity, pinned
 // controllers, store, working copies and jobs.
 func Daemon(root string) string { return filepath.Join(root, "daemon") }
+
+// Dispatcher is the dispatcher's folder under root: its queue and the address
+// it answers on.
+func Dispatcher(root string) string { return filepath.Join(root, "dispatcher") }
+
+// Runner is the folder of this machine's own runner under root: its jobs,
+// their logs and the address it answers on.
+func Runner(root string) string { return filepath.Join(root, "runner") }

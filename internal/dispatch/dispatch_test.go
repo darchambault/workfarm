@@ -19,7 +19,7 @@ func newFarm(t *testing.T, runners ...string) *farm {
 	f := &farm{t: t, path: filepath.Join(t.TempDir(), "with space", "queue.db")}
 	f.open()
 	for _, r := range runners {
-		f.ok(f.AddRunner(r))
+		f.ok(f.AddRunner(r, false))
 		f.connect(r)
 	}
 	return f
@@ -192,7 +192,7 @@ func TestSilenceNeverReleasesALock(t *testing.T) {
 	f := newFarm(t, "aurora", "illumia")
 	run := f.submit(Spec{Pin: "illumia"}, "gpu")
 	f.report(run, Running)
-	f.ok(f.Disconnected("illumia"))
+	f.ok(f.Disconnected("illumia", ""))
 	pinned := f.submit(Spec{Pin: "illumia"}, "gpu")
 	f.want(f.submit(Spec{}, "gpu"), Assigned, "aurora")
 	f.want(run, Running, "illumia")
@@ -225,7 +225,7 @@ func TestUndeliveredJobReturnsToItsPlace(t *testing.T) {
 	f.ok(f.Pause("aurora", true))
 	id := f.submit(Spec{}, "gpu")
 	f.want(id, Assigned, "illumia")
-	f.ok(f.Disconnected("illumia"))
+	f.ok(f.Disconnected("illumia", ""))
 	f.ok(f.Pause("aurora", false))
 	f.want(id, Assigned, "illumia") // it may have arrived, so it stays put
 	f.connect("illumia")
@@ -325,7 +325,7 @@ func TestNoOverlapUnderRandomFailures(t *testing.T) {
 				}
 			}
 		case 5:
-			f.ok(f.Disconnected(r))
+			f.ok(f.Disconnected(r, ""))
 			online[r] = false
 		case 6:
 			if rng.Intn(4) == 0 {

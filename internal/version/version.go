@@ -12,9 +12,12 @@ var Version = "0.5.0-dev"
 
 // The protocol versions this build speaks. A daemon keeps at least the two
 // previous versions so a controller one release behind keeps working.
+//
+//	1  the first
+//	2  the worker takes jobs from a dispatcher (SubmitRequest.job_id)
 const (
 	ProtocolMin uint32 = 1
-	ProtocolMax uint32 = 1
+	ProtocolMax uint32 = 2
 )
 
 // Negotiate returns the highest version both ranges contain, or 0.

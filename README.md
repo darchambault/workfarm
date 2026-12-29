@@ -55,6 +55,37 @@ Background sync: after a run, the controller leaves a `workfarm watch` running f
 
 A job is named by its id (`20261227-145838-6af71e`) or its last six characters. `attach` exits with the job's exit code, and 130 for a canceled job. Each run, attach and `results` also saves the whole log as `.workfarm/results/<host>/<job>.log`.
 
+## One queue for every machine (in development)
+
+The dispatcher replaces workgate with one queue and one set of locks for this machine and every paired worker. It decides where and when each job runs; the machines only run what they are handed and report back. For now it takes the free machine with the fewest jobs, and jobs still go through workgate wherever it is installed, so programs that call `workgate` directly stay safe beside it.
+
+It is off until you start it, as two programs on your own machine, so that the dispatcher can be restarted while jobs run:
+
+```sh
+workfarm dispatcher
+workfarm runner                 # this machine's own runner; its jobs end if it stops
+```
+
+While the dispatcher runs, `workfarm run` queues with it:
+
+```sh
+workfarm run -- powershell -File tools/validate.ps1   # listed in workfarm.toml: any machine that fits
+workfarm run --host illumia -- <command>              # pinned to one machine
+workfarm run --resource gpu -- <any command>          # not listed: runs here, in this folder
+workfarm queue                                        # machines, running and waiting jobs, and what each waits for
+workfarm move 6af71e illumia                          # send a waiting job elsewhere; `any` gives the choice back
+workfarm priority 6af71e 1
+workfarm pause illumia
+```
+
+- A lock is released only when the machine says the job ended. A worker that drops off the network keeps its jobs and their locks until it is back.
+- If the dispatcher stops, running jobs go on and the queue is kept. Nothing new starts until it is back and each machine has said what it runs.
+- If a runner stops, its jobs are lost, are shown as lost, and free their locks when the runner is back.
+- A job runs with the project's files as they are when it starts, not when it was queued.
+- `run --direct` goes around the dispatcher. A worker takes jobs from it from protocol 2 on; an older one is shown as offline, with the reason.
+
+The dispatcher answers only on this machine, to programs that can read its token in your data folder.
+
 ## Commands
 
 ```text

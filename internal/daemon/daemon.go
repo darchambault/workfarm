@@ -31,6 +31,7 @@ import (
 	"github.com/darchambault/workfarm/internal/identity"
 	"github.com/darchambault/workfarm/internal/jobs"
 	"github.com/darchambault/workfarm/internal/launcher"
+	"github.com/darchambault/workfarm/internal/procguard"
 	"github.com/darchambault/workfarm/internal/project"
 	"github.com/darchambault/workfarm/internal/release"
 	"github.com/darchambault/workfarm/internal/store"
@@ -80,12 +81,15 @@ type Daemon struct {
 	// working copy is never removed under a job about to start.
 	submitMu sync.RWMutex
 	pruning  map[string]bool // working copy folders being removed
+	// handMu makes a dispatcher's hand-overs one at a time, so that a repeat
+	// finds the job the first one made.
+	handMu sync.Mutex
 }
 
 // proc is a job's live workgate process.
 type proc struct {
 	cmd     *exec.Cmd
-	guard   *childGuard // nil if the Job Object could not be set up
+	guard   *procguard.Guard // nil if the Job Object could not be set up
 	ended   chan struct{}
 	workDir string
 }
@@ -93,7 +97,7 @@ type proc struct {
 // kill ends workgate and, through the guard, everything under it.
 func (p *proc) kill() error {
 	if p.guard != nil {
-		if err := p.guard.kill(); err == nil {
+		if err := p.guard.Kill(); err == nil {
 			return nil
 		}
 	}
@@ -470,6 +474,14 @@ func (j *jobsSvc) Submit(ctx context.Context, req *wfpb.SubmitRequest) (*wfpb.Su
 	if len(req.Command) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "no command")
 	}
+	handed := req.JobId != ""
+	if handed {
+		d.handMu.Lock()
+		defer d.handMu.Unlock()
+		if known, err := d.known(cid, req); known != nil || err != nil {
+			return known, err
+		}
+	}
 	if err := d.refuseJobs(); err != nil {
 		return nil, err
 	}
@@ -540,8 +552,11 @@ func (j *jobsSvc) Submit(ctx context.Context, req *wfpb.SubmitRequest) (*wfpb.Su
 		}
 		pulls = append(pulls, rel)
 	}
+	// The dispatcher has the locks, so a job it hands over needs no workgate.
+	// Where there still is one, other programs may be using it, and the job
+	// goes through it as well.
 	wg, err := d.workgatePath()
-	if err != nil {
+	if err != nil && !handed {
 		return nil, status.Errorf(codes.FailedPrecondition, "%v", err)
 	}
 
@@ -552,7 +567,7 @@ func (j *jobsSvc) Submit(ctx context.Context, req *wfpb.SubmitRequest) (*wfpb.Su
 		return nil, status.Errorf(codes.Unavailable, "the working copy %s is being removed by workfarm prune; run again in a moment", slug)
 	}
 	resources := append([]string{slug}, entry.Resources...)
-	if len(resources) > 4 {
+	if len(resources) > 4 && wg != "" {
 		return nil, status.Errorf(codes.InvalidArgument, "[[allow]] %q names too many resources (workgate takes up to 4 with the working copy)", entry.Name)
 	}
 	ctrl, _ := d.trust.Controller(cid)
@@ -571,11 +586,20 @@ func (j *jobsSvc) Submit(ctx context.Context, req *wfpb.SubmitRequest) (*wfpb.Su
 		Resources:      resources,
 		Pulls:          pulls,
 		Created:        time.Now().UTC(),
+		Attempt:        int(req.Attempt),
+	}
+	if handed {
+		job.ID = req.JobId
 	}
 	// Beside the working copy: what prune shows, and when it was last used.
 	os.MkdirAll(filepath.Dir(job.WorkDir), 0o755)
 	fsutil.WriteAtomic(job.WorkDir+sourceSuffix, []byte(job.SourcePath), 0o644)
 	dir := d.jobDir(job.ID)
+	if handed { // an earlier attempt that has ended
+		if err := os.RemoveAll(string(dir)); err != nil {
+			return nil, status.Errorf(codes.Unavailable, "clear the earlier attempt: %v", err)
+		}
+	}
 	if err := os.MkdirAll(string(dir), 0o755); err != nil {
 		return nil, status.Errorf(codes.Internal, "%v", err)
 	}
@@ -590,10 +614,36 @@ func (j *jobsSvc) Submit(ctx context.Context, req *wfpb.SubmitRequest) (*wfpb.Su
 	}
 	if err := d.start(job, dir, wg); err != nil {
 		dir.WriteEnd(jobs.End{State: wfpb.JobState_JOB_STATE_FAILED, ExitCode: -1, Reason: err.Error(), At: time.Now().UTC()})
-		return nil, status.Errorf(codes.Internal, "start workgate: %v", err)
+		return nil, status.Errorf(codes.Internal, "start the job: %v", err)
 	}
 	d.cfg.Log.Printf("job %s from %s: %s (%s) in %s", job.ID, ctrl.HostName, entry.Name, strings.Join(job.Command, " "), slug)
 	return &wfpb.SubmitResponse{JobId: job.ID, AllowName: entry.Name, WorkSlug: slug}, nil
+}
+
+// known answers a hand-over of a job the worker already has: the same answer
+// for the same attempt, and a refusal while another attempt still runs.
+func (d *Daemon) known(cid string, req *wfpb.SubmitRequest) (*wfpb.SubmitResponse, error) {
+	if !jobs.ValidID(req.JobId) || req.Attempt < 1 {
+		return nil, status.Errorf(codes.InvalidArgument, "invalid job id %q or attempt %d", req.JobId, req.Attempt)
+	}
+	dir := d.jobDir(req.JobId)
+	job, err := dir.ReadJob()
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "read job %s: %v", req.JobId, err)
+	}
+	if !strings.EqualFold(job.ControllerID, cid) || job.Attempt == 0 {
+		return nil, status.Errorf(codes.AlreadyExists, "the worker has another job %s", req.JobId)
+	}
+	if job.Attempt == int(req.Attempt) {
+		return &wfpb.SubmitResponse{JobId: job.ID, AllowName: job.AllowName, WorkSlug: job.WorkSlug}, nil
+	}
+	if _, ended := dir.ReadEnd(); !ended {
+		return nil, status.Errorf(codes.Unavailable, "attempt %d of job %s has not ended", job.Attempt, job.ID)
+	}
+	return nil, nil
 }
 
 func (d *Daemon) workgatePath() (string, error) {
@@ -607,7 +657,8 @@ func (d *Daemon) workgatePath() (string, error) {
 	return p, nil
 }
 
-// start launches `workgate run <resources> --label ... -- workfarm exec`.
+// start launches `workgate run <resources> --label ... -- workfarm exec`, or
+// exec alone if workgate is empty.
 // Its output, and that of exec and the command, go to the job's log.
 func (d *Daemon) start(job *jobs.Job, dir jobs.Dir, workgate string) error {
 	logf, err := os.OpenFile(dir.LogPath(), os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o644)
@@ -621,15 +672,18 @@ func (d *Daemon) start(job *jobs.Job, dir jobs.Dir, workgate string) error {
 	args := []string{"run", strings.Join(job.Resources, ","), "--label", label, "--",
 		d.cfg.Exe, "exec", "--home", d.cfg.RootHome, job.ID}
 	cmd := exec.Command(workgate, args...)
+	if workgate == "" {
+		cmd = exec.Command(d.cfg.Exe, "exec", "--home", d.cfg.RootHome, job.ID)
+	}
 	cmd.Stdout = logf
 	cmd.Stderr = logf
 	cmd.Dir = string(dir)
-	setupChild(cmd)
+	procguard.Setup(cmd)
 	if err := cmd.Start(); err != nil {
 		logf.Close()
 		return err
 	}
-	guard, gerr := newChildGuard(cmd.Process)
+	guard, gerr := procguard.New(cmd.Process)
 	if gerr != nil {
 		d.cfg.Log.Printf("job %s: could not tie workgate to the daemon's lifetime: %v", job.ID, gerr)
 	}
@@ -642,7 +696,7 @@ func (d *Daemon) start(job *jobs.Job, dir jobs.Dir, workgate string) error {
 		defer release()
 		err := cmd.Wait()
 		if guard != nil {
-			guard.close()
+			guard.Close()
 		}
 		code := 0
 		var ee *exec.ExitError
@@ -662,7 +716,7 @@ func (d *Daemon) start(job *jobs.Job, dir jobs.Dir, workgate string) error {
 			end.Reason = fmt.Sprintf("workfarm exec ended without a result (exit %d)", code)
 		} else {
 			end.State, end.ExitCode = wfpb.JobState_JOB_STATE_FAILED, code
-			end.Reason = fmt.Sprintf("workgate exited %d before the job started", code)
+			end.Reason = fmt.Sprintf("exited %d before the job started", code)
 		}
 		if end.Reason != "" && end.State == wfpb.JobState_JOB_STATE_FAILED {
 			if _, ok := dir.ReadResult(); !ok {
@@ -707,6 +761,7 @@ func (d *Daemon) info(dir jobs.Dir, job *jobs.Job) *wfpb.JobInfo {
 		SourcePath:  job.SourcePath,
 		Branch:      job.Branch,
 		Commit:      job.Commit,
+		Attempt:     int32(job.Attempt),
 	}
 	if s, ok := dir.ReadStarted(); ok {
 		in.State = wfpb.JobState_JOB_STATE_RUNNING
@@ -771,6 +826,9 @@ func (j *jobsSvc) List(ctx context.Context, req *wfpb.ListJobsRequest) (*wfpb.Li
 	if limit <= 0 {
 		limit = 50
 	}
+	if req.HandedOver {
+		return d.handedOver(cid, req.JobIds), nil
+	}
 	entries, _ := os.ReadDir(d.jobsDir())
 	resp := &wfpb.ListJobsResponse{}
 	// Job ids start with their creation time, so name order is age order.
@@ -787,6 +845,30 @@ func (j *jobsSvc) List(ctx context.Context, req *wfpb.ListJobsRequest) (*wfpb.Li
 		resp.Jobs = append(resp.Jobs, d.info(dir, job))
 	}
 	return resp, nil
+}
+
+// handedOver lists a dispatcher's jobs that have not ended, and those in ids.
+func (d *Daemon) handedOver(cid string, ids []string) *wfpb.ListJobsResponse {
+	want := map[string]bool{}
+	d.mu.Lock()
+	for id := range d.running {
+		want[id] = true
+	}
+	d.mu.Unlock()
+	for _, id := range ids {
+		if jobs.ValidID(id) {
+			want[id] = true
+		}
+	}
+	resp := &wfpb.ListJobsResponse{}
+	for id := range want {
+		dir := d.jobDir(id)
+		job, err := dir.ReadJob()
+		if err == nil && job.Attempt > 0 && strings.EqualFold(job.ControllerID, cid) {
+			resp.Jobs = append(resp.Jobs, d.info(dir, job))
+		}
+	}
+	return resp
 }
 
 // Attach replays the log from the start, then follows it until the job has

@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 	"sync"
 	"time"
@@ -56,10 +57,17 @@ const (
 
 // Spec is what a submitter asks for.
 type Spec struct {
-	Command  []string `json:"command"`
-	Dir      string   `json:"dir,omitempty"`     // the source folder
-	Project  string   `json:"project,omitempty"` // for display and filtering
-	Label    string   `json:"label,omitempty"`
+	Command []string `json:"command"`
+	Dir     string   `json:"dir,omitempty"`     // the source folder
+	Project string   `json:"project,omitempty"` // for display and filtering
+	Label   string   `json:"label,omitempty"`
+	// Allow is the project's [[allow]] entry the command matched. Only such a
+	// job can leave this machine.
+	Allow string   `json:"allow,omitempty"`
+	Pulls []string `json:"pulls,omitempty"` // extra paths to bring back
+	// Env is the submitter's environment, for a job that runs on this
+	// machine. It can hold secrets, so the API never shows it.
+	Env      []string `json:"env,omitempty"`
 	Priority int      `json:"priority"` // 0 means PriorityDefault
 	Claims   []Claim  `json:"claims,omitempty"`
 	// Runners that can run the job; empty means any.
@@ -108,15 +116,42 @@ type Runner struct {
 	Name   string `json:"name"`
 	Online bool   `json:"online"`
 	Paused bool   `json:"paused"`
+	Local  bool   `json:"local,omitempty"` // the machine the dispatcher is on
+	// Note says why the runner is offline, if anyone knows.
+	Note  string `json:"note,omitempty"`
+	Specs *Specs `json:"specs,omitempty"` // nil until it has connected once
+	Load  *Load  `json:"load,omitempty"`
+}
+
+// Specs is what a machine has. It is saved, so that a job can be matched to a
+// machine that is switched off right now.
+type Specs struct {
+	Version       string              `json:"version,omitempty"`
+	OS            string              `json:"os"`
+	Arch          string              `json:"arch"`
+	Cores         int                 `json:"cores"`
+	RAMTotalMB    uint64              `json:"ram_total_mb"`
+	GPUs          []string            `json:"gpus,omitempty"`
+	Unity         map[string][]string `json:"unity,omitempty"` // version -> modules
+	UnityLicensed bool                `json:"unity_licensed,omitempty"`
+	Toolchains    []string            `json:"toolchains,omitempty"`
+}
+
+// Load is how busy a machine is. It is not saved.
+type Load struct {
+	At          time.Time `json:"at"`
+	BusyPercent int       `json:"busy_percent"` // -1: unknown
+	RAMFreeMB   uint64    `json:"ram_free_mb"`
+	DiskFreeMB  uint64    `json:"disk_free_mb,omitempty"`
 }
 
 // Report is a runner's word on one job it was handed.
 type Report struct {
-	JobID    string
-	Attempt  int
-	State    State // Running, or an ended state
-	ExitCode int
-	Reason   string
+	JobID    string `json:"job_id"`
+	Attempt  int    `json:"attempt"`
+	State    State  `json:"state"` // Assigned (still on its way), Running, or an ended state
+	ExitCode int    `json:"exit_code"`
+	Reason   string `json:"reason,omitempty"`
 }
 
 // Order tells a runner to do something with a job.
@@ -241,9 +276,15 @@ func (e *edit) runner(d *Dispatcher, name string) *Runner {
 }
 
 // commit places what can start after the edit, saves everything in one
-// transaction, and only then applies it. Callers hold d.mu.
+// transaction, and only then applies it. An edit that changes nothing is
+// dropped. Callers hold d.mu.
 func (d *Dispatcher) commit(e *edit) error {
 	d.place(e)
+	maps.DeleteFunc(e.jobs, func(id string, j *Job) bool { return reflect.DeepEqual(j, d.jobs[id]) })
+	maps.DeleteFunc(e.runners, func(n string, r *Runner) bool { return reflect.DeepEqual(r, d.runners[n]) })
+	if len(e.jobs) == 0 && len(e.runners) == 0 {
+		return nil
+	}
 	if err := d.store.save(e.jobs, e.runners); err != nil {
 		return fmt.Errorf("%w: %w", errSave, err)
 	}
@@ -255,9 +296,13 @@ func (d *Dispatcher) commit(e *edit) error {
 		}
 	}
 	maps.Copy(d.runners, e.runners)
+	d.signal()
+	return nil
+}
+
+func (d *Dispatcher) signal() {
 	close(d.changed)
 	d.changed = make(chan struct{})
-	return nil
 }
 
 // view is the live state as it will be once e is applied.
@@ -417,17 +462,19 @@ func (d *Dispatcher) change(id string, f func(*Job) error) error {
 }
 
 // AddRunner makes a runner known, offline until it connects.
-func (d *Dispatcher) AddRunner(name string) error {
+func (d *Dispatcher) AddRunner(name string, local bool) error {
 	if name == "" {
 		return errors.New("a runner needs a name")
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.runners[name] != nil {
-		return nil
-	}
 	e := d.begin()
-	e.runners[name] = &Runner{Name: name}
+	r := e.runner(d, name)
+	if r == nil {
+		r = &Runner{Name: name}
+		e.runners[name] = r
+	}
+	r.Local = local
 	return d.commit(e)
 }
 
@@ -437,10 +484,52 @@ func (d *Dispatcher) Pause(name string, paused bool) error {
 	return d.changeRunner(name, func(r *Runner) { r.Paused = paused })
 }
 
-// Disconnected records that a runner cannot be reached. Its jobs may still be
-// running, so they keep their locks.
-func (d *Dispatcher) Disconnected(name string) error {
-	return d.changeRunner(name, func(r *Runner) { r.Online = false })
+// Disconnected records that a runner cannot be reached, and why. Its jobs may
+// still be running, so they keep their locks.
+func (d *Dispatcher) Disconnected(name, why string) error {
+	return d.changeRunner(name, func(r *Runner) { r.Online, r.Note = false, why })
+}
+
+// Undelivered puts a job back in the queue after it certainly never reached
+// its runner, which is marked offline.
+func (d *Dispatcher) Undelivered(name, id string, attempt int, why string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	e := d.begin()
+	r, j := e.runner(d, name), e.job(d, id)
+	if r == nil {
+		return fmt.Errorf("%w: %s", ErrNoRunner, name)
+	}
+	r.Online, r.Note = false, why
+	if j != nil && j.State == Assigned && j.Runner == name && j.Attempt == attempt {
+		if j.CancelRequested {
+			d.end(j, Canceled, 0, "canceled before it started")
+		} else {
+			j.State, j.Runner = Waiting, ""
+		}
+	}
+	return d.commit(e)
+}
+
+// Machine records what a runner has and how busy it is.
+func (d *Dispatcher) Machine(name string, s Specs, l Load) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	cur := d.runners[name]
+	if cur == nil {
+		return fmt.Errorf("%w: %s", ErrNoRunner, name)
+	}
+	if cur.Specs != nil && reflect.DeepEqual(*cur.Specs, s) {
+		c := *cur
+		c.Load = &l
+		d.runners[name] = &c
+		d.signal()
+		return nil
+	}
+	e := d.begin()
+	r := e.runner(d, name)
+	r.Specs, r.Load = &s, &l
+	return d.commit(e)
 }
 
 func (d *Dispatcher) changeRunner(name string, f func(*Runner)) error {
@@ -459,7 +548,8 @@ func (d *Dispatcher) changeRunner(name string, f func(*Runner)) error {
 // ended and not yet acknowledged, and brings the records in line with it:
 //
 //   - a job it reports is updated;
-//   - a job it was sent but never got goes back to its place in the queue;
+//   - a job it never got goes back to its place in the queue, if the runner
+//     was offline; one assigned to a runner that is online is still to be sent;
 //   - a job it had and no longer knows is lost.
 //
 // It returns the reported jobs the runner should stop, because the dispatcher
@@ -473,7 +563,8 @@ func (d *Dispatcher) Connected(name string, has []Report) (stop []Report, err er
 	if r == nil {
 		return nil, fmt.Errorf("%w: %s", ErrNoRunner, name)
 	}
-	r.Online = true
+	wasOnline := r.Online
+	r.Online, r.Note = true, ""
 	known := map[string]bool{}
 	for _, rep := range has {
 		if d.apply(e, name, rep) {
@@ -491,7 +582,9 @@ func (d *Dispatcher) Connected(name string, has []Report) (stop []Report, err er
 		case c.CancelRequested:
 			d.end(c, Canceled, 0, "canceled")
 		case c.State == Assigned:
-			c.State, c.Runner = Waiting, ""
+			if !wasOnline {
+				c.State, c.Runner = Waiting, ""
+			}
 		case c.Spec.Rerun && c.Reruns == 0:
 			c.State, c.Runner, c.Started = Waiting, "", time.Time{}
 			c.Reruns++
@@ -515,15 +608,18 @@ func (d *Dispatcher) Reported(name string, rep Report) (bool, error) {
 }
 
 func (d *Dispatcher) apply(e *edit, runner string, rep Report) bool {
-	if rep.State != Running && !rep.State.Ended() {
+	if rep.State == Waiting {
 		return false
 	}
 	cur := d.jobs[rep.JobID]
 	if cur == nil || !cur.State.Held() || cur.Runner != runner || cur.Attempt != rep.Attempt {
 		return false
 	}
+	if rep.State == Assigned {
+		return true
+	}
 	j := e.job(d, rep.JobID)
-	if j.Started.IsZero() {
+	if j.Started.IsZero() && (rep.State == Running || rep.State == Finished) {
 		j.Started = d.now().UTC()
 	}
 	if rep.State == Running {
@@ -556,6 +652,20 @@ func (d *Dispatcher) Orders(name string) []Order {
 	}
 	slices.SortFunc(out, func(a, b Order) int { return before(&a.Job, &b.Job) })
 	return out
+}
+
+// heldBy lists the jobs a runner has or is about to get.
+func (d *Dispatcher) heldBy(name string) []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	ids := []string{}
+	for id, j := range d.jobs {
+		if j.State.Held() && j.Runner == name {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	return ids
 }
 
 // Snapshot returns the live state: runners, jobs and locks.

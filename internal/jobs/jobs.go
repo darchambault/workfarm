@@ -45,6 +45,8 @@ type Job struct {
 	Resources      []string  `json:"resources"`
 	Pulls          []string  `json:"pulls,omitempty"`
 	Created        time.Time `json:"created"`
+	// Attempt is set for a job a dispatcher handed over.
+	Attempt int `json:"attempt,omitempty"`
 }
 
 // Started is started.json.

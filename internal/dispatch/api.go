@@ -29,6 +29,8 @@ type API struct {
 	token string
 	mux   *http.ServeMux
 	now   func() time.Time
+	// Prepare, if set, completes a submitted Spec, or refuses it.
+	Prepare func(Spec) (Spec, error)
 
 	mu       sync.Mutex
 	keys     map[string]time.Time // one-time keys and when they expire
@@ -60,10 +62,13 @@ func NewAPI(d *Dispatcher, token string) (*API, error) {
 	}
 	a := &API{d: d, token: token, mux: http.NewServeMux(), now: time.Now,
 		keys: map[string]time.Time{}, sessions: map[string]time.Time{}}
-	a.mux.HandleFunc("GET /api/state", func(w http.ResponseWriter, r *http.Request) { reply(w, d.Snapshot()) })
+	a.mux.HandleFunc("GET /api/state", func(w http.ResponseWriter, r *http.Request) { reply(w, a.state()) })
 	a.mux.HandleFunc("GET /api/events", a.events)
 	a.mux.HandleFunc("GET /api/history", func(w http.ResponseWriter, r *http.Request) {
 		jobs, err := d.History(limit(r))
+		for i := range jobs {
+			jobs[i] = public(jobs[i])
+		}
 		answer(w, jobs, err)
 	})
 	a.mux.HandleFunc("GET /api/changes", func(w http.ResponseWriter, r *http.Request) {
@@ -72,7 +77,7 @@ func NewAPI(d *Dispatcher, token string) (*API, error) {
 	})
 	a.mux.HandleFunc("GET /api/jobs/{id}", func(w http.ResponseWriter, r *http.Request) {
 		j, err := d.Job(r.PathValue("id"))
-		answer(w, j, err)
+		answer(w, public(j), err)
 	})
 	a.mux.HandleFunc("POST /api/jobs", a.submit)
 	a.mux.HandleFunc("POST /api/jobs/{id}/rerun", a.rerun)
@@ -211,6 +216,20 @@ func secret() string {
 	return hex.EncodeToString(b[:])
 }
 
+// public is a job without the submitter's environment.
+func public(j Job) Job {
+	j.Spec.Env = nil
+	return j
+}
+
+func (a *API) state() Snapshot {
+	s := a.d.Snapshot()
+	for i := range s.Jobs {
+		s.Jobs[i] = public(s.Jobs[i])
+	}
+	return s
+}
+
 func (a *API) submit(w http.ResponseWriter, r *http.Request) {
 	if from(w) != FromCommand {
 		http.Error(w, "the dashboard cannot submit new commands", http.StatusForbidden)
@@ -220,8 +239,15 @@ func (a *API) submit(w http.ResponseWriter, r *http.Request) {
 	if !read(w, r, &s) {
 		return
 	}
+	if a.Prepare != nil {
+		var err error
+		if s, err = a.Prepare(s); err != nil {
+			answer(w, nil, err)
+			return
+		}
+	}
 	j, err := a.d.Submit(s)
-	answer(w, j, err)
+	answer(w, public(j), err)
 }
 
 // rerun submits an ended job again, as it was.
@@ -238,7 +264,7 @@ func (a *API) rerun(w http.ResponseWriter, r *http.Request) {
 	if err == nil {
 		err = a.d.note(from(w), "rerun", old.ID, j.ID)
 	}
-	answer(w, j, err)
+	answer(w, public(j), err)
 }
 
 type body struct {
@@ -275,7 +301,7 @@ func (a *API) events(w http.ResponseWriter, r *http.Request) {
 	defer alive.Stop()
 	for {
 		changed := a.d.Changed()
-		data, err := json.Marshal(a.d.Snapshot())
+		data, err := json.Marshal(a.state())
 		if err != nil {
 			return
 		}

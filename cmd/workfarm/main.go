@@ -22,7 +22,9 @@ import (
 	"github.com/darchambault/workfarm/internal/controller"
 	"github.com/darchambault/workfarm/internal/daemon"
 	"github.com/darchambault/workfarm/internal/discovery"
+	"github.com/darchambault/workfarm/internal/dispatch"
 	"github.com/darchambault/workfarm/internal/execjob"
+	"github.com/darchambault/workfarm/internal/farm"
 	"github.com/darchambault/workfarm/internal/home"
 	"github.com/darchambault/workfarm/internal/identity"
 	"github.com/darchambault/workfarm/internal/jobs"
@@ -65,6 +67,21 @@ On your machine (the controller):
   workfarm prune [--host <name>] [--days <n>] [--yes]
                                                    remove your working copies unused for 30 days
 
+With the dispatcher (one queue and one set of locks for every machine):
+  workfarm dispatcher [--name <name>]              run the dispatcher on this machine
+  workfarm runner [--workgate <path>|auto|none]    run this machine's own runner beside it
+  workfarm run [--host <machine>] [--resource <name>[,<name>...]]... [--tag <name>]...
+               [--block-tag <name>]... [--block-all] [--priority <1-5>] [--label <text>]
+               [--detach] [--direct] -- <command> [args...]
+                                                   queue a job; the dispatcher picks the machine.
+                                                   A command workfarm.toml does not list runs
+                                                   here, in the current folder
+  workfarm queue [--machine <name>] [--recent <n>] [--json]
+  workfarm monitor [--machine <name>]              the queue, kept up to date
+  workfarm priority <job> <1-5>                    move a waiting job in the queue
+  workfarm move <job> <machine>|any                send a waiting job to one machine
+  workfarm pause|resume <machine>                  stop or resume giving it new jobs
+
   <job> is a job id or its last six characters. A job outlives the
   connection: if the controller stops or the network drops, the job keeps
   running and attach picks it up again.
@@ -99,6 +116,22 @@ func run(args []string) int {
 	switch cmd {
 	case "run":
 		return cmdRun(rest)
+	case "dispatcher":
+		return cmdDispatcher(rest)
+	case "runner":
+		return cmdRunner(rest)
+	case "queue":
+		return cmdQueue(rest)
+	case "monitor":
+		return cmdMonitor(rest)
+	case "priority":
+		return cmdPriority(rest)
+	case "move":
+		return cmdMove(rest)
+	case "pause":
+		return cmdPause(rest, true)
+	case "resume":
+		return cmdPause(rest, false)
 	case "attach":
 		return cmdAttach(rest)
 	case "logs":
@@ -212,6 +245,11 @@ func cmdRun(args []string) int {
 	detach := fs.Bool("detach", false, "return as soon as the job is queued")
 	var pulls multiFlag
 	fs.Var(&pulls, "pull", "path in the project to bring back after the job (repeatable)")
+	var needs claimFlags
+	needs.register(fs)
+	priority := fs.Int("priority", 0, "1 (highest) to 5; the default is 3")
+	label := fs.String("label", "", "what to call the job in the queue")
+	direct := fs.Bool("direct", false, "do not use the dispatcher, even if it runs")
 	if err := fs.Parse(args); err != nil {
 		return exitUsage
 	}
@@ -223,11 +261,21 @@ func cmdRun(args []string) int {
 	if c == nil {
 		return code
 	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	if cl := (farm.Client{Root: root()}); !*direct && cl.Running(ctx) {
+		s := dispatch.Spec{Command: command, Label: *label, Priority: *priority, Claims: needs.claims(), Pulls: pulls, Pin: *host}
+		if s.Pin == "auto" {
+			s.Pin = ""
+		}
+		return runDispatched(ctx, cl, c, s, *detach)
+	}
+	if len(needs.claims()) > 0 || *priority != 0 || *label != "" {
+		return fail(exitUsage, "--resource, --tag, --block-tag, --block-all, --priority and --label need the dispatcher: start it with `workfarm dispatcher`")
+	}
 	if wg, err := exec.LookPath("workgate"); err == nil {
 		c.LocalWorkgate = wg
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-	defer stop()
 	res, err := c.Run(ctx, controller.RunOptions{Host: *host, Pulls: pulls, Command: command, Detach: *detach,
 		AfterSend: func(root string) { startWatcher(c, root) }})
 	if err != nil {
@@ -400,6 +448,9 @@ func jobArgs(name string, args []string) (*controller.Controller, controller.Job
 }
 
 func cmdAttach(args []string) int {
+	if cl, j, ok := dispatched(args); ok {
+		return attachDispatched(cl, j)
+	}
 	c, ref, code := jobArgs("attach", args)
 	if c == nil {
 		return code
@@ -414,6 +465,11 @@ func cmdAttach(args []string) int {
 }
 
 func cmdLogs(args []string) int {
+	if cl, j, ok := dispatched(args); ok {
+		if _, err := os.Stat(cl.LocalLog(j.ID)); err == nil || j.Runner == "" {
+			return logsLocal(cl, j)
+		}
+	}
 	c, ref, code := jobArgs("logs", args)
 	if c == nil {
 		return code
@@ -437,6 +493,9 @@ func jobFailure(err error) int {
 }
 
 func cmdCancel(args []string) int {
+	if cl, j, ok := dispatched(args); ok {
+		return cancelDispatched(cl, j)
+	}
 	c, ref, code := jobArgs("cancel", args)
 	if c == nil {
 		return code
