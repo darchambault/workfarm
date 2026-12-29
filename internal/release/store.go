@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"time"
 
 	"github.com/darchambault/workfarm/internal/version"
 )
@@ -36,6 +37,9 @@ func (s Store) Add(signer Signer, m Manifest, binary string) (Signed, error) {
 		return Signed{}, err
 	}
 	m.SHA256, m.Size = sum, size
+	if m.Created.IsZero() {
+		m.Created = time.Now().UTC().Truncate(time.Second)
+	}
 	doc, sig, err := SignManifest(signer, m)
 	if err != nil {
 		return Signed{}, err
