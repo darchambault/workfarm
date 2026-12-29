@@ -1,0 +1,145 @@
+package dispatch
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+
+	_ "modernc.org/sqlite"
+)
+
+// store keeps jobs and runners in SQLite. Only the dispatcher process opens
+// it. synchronous=FULL, because a lock forgotten in a power cut could be
+// given out twice.
+type store struct{ db *sql.DB }
+
+const schema = `
+CREATE TABLE IF NOT EXISTS jobs (
+  id     TEXT PRIMARY KEY,
+  seq    INTEGER NOT NULL UNIQUE,
+  live   INTEGER NOT NULL,
+  ended  INTEGER NOT NULL DEFAULT 0, -- unix milliseconds
+  record TEXT NOT NULL               -- the Job as JSON
+);
+CREATE INDEX IF NOT EXISTS jobs_live ON jobs (live, ended);
+CREATE TABLE IF NOT EXISTS runners (
+  name   TEXT PRIMARY KEY,
+  paused INTEGER NOT NULL
+);`
+
+func openStore(path string) (*store, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return nil, err
+	}
+	u := url.URL{Scheme: "file", Opaque: (&url.URL{Path: filepath.ToSlash(path)}).EscapedPath()}
+	db, err := sql.Open("sqlite", u.String()+
+		"?_txlock=immediate&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)")
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(schema); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("opening %s: %w", path, err)
+	}
+	return &store{db}, nil
+}
+
+func (s *store) close() error { return s.db.Close() }
+
+func (s *store) load() (jobs map[string]*Job, runners map[string]*Runner, seq int64, err error) {
+	jobs, runners = map[string]*Job{}, map[string]*Runner{}
+	list, err := s.query(`SELECT record FROM jobs WHERE live = 1`)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	for i := range list {
+		jobs[list[i].ID] = &list[i]
+	}
+	if err := s.db.QueryRow(`SELECT IFNULL(MAX(seq), 0) FROM jobs`).Scan(&seq); err != nil {
+		return nil, nil, 0, err
+	}
+	rows, err := s.db.Query(`SELECT name, paused FROM runners`)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var r Runner
+		if err := rows.Scan(&r.Name, &r.Paused); err != nil {
+			return nil, nil, 0, err
+		}
+		runners[r.Name] = &r
+	}
+	return jobs, runners, seq, rows.Err()
+}
+
+func (s *store) save(jobs map[string]*Job, runners map[string]*Runner) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, j := range jobs {
+		rec, err := json.Marshal(j)
+		if err != nil {
+			return err
+		}
+		var ended int64
+		if j.State.Ended() {
+			ended = j.Ended.UnixMilli()
+		}
+		if _, err := tx.Exec(`INSERT INTO jobs (id, seq, live, ended, record) VALUES (?, ?, ?, ?, ?)
+			ON CONFLICT (id) DO UPDATE SET live = excluded.live, ended = excluded.ended, record = excluded.record`,
+			j.ID, j.Seq, !j.State.Ended(), ended, string(rec)); err != nil {
+			return err
+		}
+	}
+	for _, r := range runners {
+		if _, err := tx.Exec(`INSERT INTO runners (name, paused) VALUES (?, ?)
+			ON CONFLICT (name) DO UPDATE SET paused = excluded.paused`, r.Name, r.Paused); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *store) job(id string) (Job, error) {
+	list, err := s.query(`SELECT record FROM jobs WHERE id = ?`, id)
+	if err != nil {
+		return Job{}, err
+	}
+	if len(list) == 0 {
+		return Job{}, errors.New("no such job: " + id)
+	}
+	return list[0], nil
+}
+
+func (s *store) history(limit int) ([]Job, error) {
+	return s.query(`SELECT record FROM jobs WHERE live = 0 ORDER BY ended DESC, seq DESC LIMIT ?`, limit)
+}
+
+func (s *store) query(q string, args ...any) ([]Job, error) {
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Job
+	for rows.Next() {
+		var rec string
+		var j Job
+		if err := rows.Scan(&rec); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal([]byte(rec), &j); err != nil {
+			return nil, fmt.Errorf("a saved job is unreadable: %w", err)
+		}
+		out = append(out, j)
+	}
+	return out, rows.Err()
+}
