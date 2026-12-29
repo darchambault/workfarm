@@ -31,6 +31,7 @@ import (
 	"github.com/darchambault/workfarm/internal/jobs"
 	"github.com/darchambault/workfarm/internal/project"
 	"github.com/darchambault/workfarm/internal/store"
+	"github.com/darchambault/workfarm/internal/sysinfo"
 	"github.com/darchambault/workfarm/internal/transport"
 	"github.com/darchambault/workfarm/internal/trust"
 	"github.com/darchambault/workfarm/internal/version"
@@ -49,6 +50,8 @@ type Config struct {
 	Workgate string // path to workgate; empty = look it up on PATH
 	Exe      string // path to the workfarm binary, for `workfarm exec`
 	Log      *log.Logger
+	// NoAnnounce keeps the daemon off mDNS; manual host lists still work.
+	NoAnnounce bool
 }
 
 // Daemon is a running worker.
@@ -58,6 +61,8 @@ type Daemon struct {
 	trust    trust.Daemon
 	blobs    store.Store
 	hostName string
+
+	queue queueReader
 
 	mu      sync.Mutex
 	running map[string]*proc // job id -> its live workgate process
@@ -165,6 +170,9 @@ func (d *Daemon) Serve(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if !d.cfg.NoAnnounce {
+		go d.announce(ctx, lis.Addr().(*net.TCPAddr).Port)
+	}
 	return d.ServeListener(ctx, lis)
 }
 
@@ -188,6 +196,7 @@ func (d *Daemon) ServeListener(ctx context.Context, lis net.Listener) error {
 	wfpb.RegisterPairingServer(srv, &pairing{d: d})
 	wfpb.RegisterStoreServer(srv, &storeSvc{d: d})
 	wfpb.RegisterJobsServer(srv, &jobsSvc{d: d})
+	wfpb.RegisterWorkerServer(srv, &workerSvc{d: d})
 	d.cfg.Log.Printf("workfarm daemon %s listening on %s, id %s", version.Version, lis.Addr(), identity.Short(d.id.Fingerprint))
 	go func() {
 		<-ctx.Done()
@@ -448,6 +457,10 @@ func (j *jobsSvc) Submit(ctx context.Context, req *wfpb.SubmitRequest) (*wfpb.Su
 	if !ok {
 		d.cfg.Log.Printf("refused command from %s: not allowlisted: %q", identity.Short(cid), req.Command)
 		return nil, status.Errorf(codes.PermissionDenied, "command is not allowlisted in %s: add an [[allow]] entry", project.FileName)
+	}
+	in := sysinfo.Read(d.cfg.Home)
+	if lacks := entry.Missing(project.Machine{RAMTotalMB: in.RAMTotalMB, GPUs: len(in.GPUs)}); len(lacks) > 0 {
+		return nil, status.Errorf(codes.FailedPrecondition, "[[allow]] %q needs what this worker lacks: %s", entry.Name, strings.Join(lacks, "; "))
 	}
 	pulls := append([]string{}, entry.Pull...)
 	for _, p := range req.Pulls {

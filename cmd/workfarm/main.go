@@ -20,6 +20,7 @@ import (
 	"github.com/darchambault/workfarm/internal/awake"
 	"github.com/darchambault/workfarm/internal/controller"
 	"github.com/darchambault/workfarm/internal/daemon"
+	"github.com/darchambault/workfarm/internal/discovery"
 	"github.com/darchambault/workfarm/internal/execjob"
 	"github.com/darchambault/workfarm/internal/home"
 	"github.com/darchambault/workfarm/internal/identity"
@@ -41,15 +42,21 @@ const (
 const usage = `workfarm runs heavy jobs on another computer on the LAN.
 
 On your machine (the controller):
-  workfarm pair <address>[:port] [--name <name>]   pair with a worker
+  workfarm pair [<address>[:port] | <name>] [--name <name>]
+                                                   pair with a worker (none given: the one
+                                                   unpaired worker announcing itself)
+  workfarm discover                                workers announcing themselves on the network
   workfarm hosts                                   list paired workers
   workfarm unpair <name>                           forget a worker
-  workfarm run [--host <name>] [--detach] [--pull <path>]... -- <command> [args...]
+  workfarm run [--host <name>|auto] [--detach] [--pull <path>]... -- <command> [args...]
   workfarm attach <job>                            replay a job's log, follow it, pull its results
   workfarm logs <job>                              print a job's log so far
   workfarm cancel <job>                            stop a queued or running job
   workfarm jobs [--host <name>] [--limit <n>]      your jobs on each worker
   workfarm results <job>                           pull an ended job's results and log again
+  workfarm sync [--host <name>]                    send the project's changes to workers now
+  workfarm watch [--stop | --status]               keep sending changes as files change
+                                                   (run starts one in the background)
 
   <job> is a job id or its last six characters. A job outlives the
   connection: if the controller stops or the network drops, the job keeps
@@ -94,6 +101,12 @@ func run(args []string) int {
 		return cmdResults(rest)
 	case "pair":
 		return cmdPair(rest)
+	case "discover":
+		return cmdDiscover(rest)
+	case "sync":
+		return cmdSync(rest)
+	case "watch":
+		return cmdWatch(rest)
 	case "hosts":
 		return cmdHosts(rest)
 	case "unpair":
@@ -175,7 +188,7 @@ func parseInterleaved(fs *flag.FlagSet, args []string) ([]string, error) {
 
 func cmdRun(args []string) int {
 	fs := newFlags("run")
-	host := fs.String("host", "", "worker to run on (default: the only paired worker)")
+	host := fs.String("host", "", "worker to run on, or auto to pick the least busy one that fits (default: the only paired worker)")
 	detach := fs.Bool("detach", false, "return as soon as the job is queued")
 	var pulls multiFlag
 	fs.Var(&pulls, "pull", "path in the project to bring back after the job (repeatable)")
@@ -192,11 +205,135 @@ func cmdRun(args []string) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	res, err := c.Run(ctx, controller.RunOptions{Host: *host, Pulls: pulls, Command: command, Detach: *detach})
+	res, err := c.Run(ctx, controller.RunOptions{Host: *host, Pulls: pulls, Command: command, Detach: *detach,
+		AfterSend: func(root string) { startWatcher(c, root) }})
 	if err != nil {
 		return runFailure(ctx, res, err)
 	}
 	return res.ExitCode
+}
+
+// startWatcher keeps the project synced in the background after a run, so
+// the next run has nothing left to send. WORKFARM_WATCH=0 turns it off.
+func startWatcher(c *controller.Controller, root string) {
+	if os.Getenv("WORKFARM_WATCH") == "0" {
+		return
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return
+	}
+	started, err := c.StartWatcher(exe, root, watchIdle)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[workfarm] background sync did not start: %v\n", err)
+	} else if started {
+		fmt.Fprintf(os.Stderr, "[workfarm] background sync started: edits are sent as you make them (`workfarm watch --stop` ends it)\n")
+	}
+}
+
+const watchIdle = 8 * time.Hour
+
+// projectRootArg is the project named on the command line, or the one
+// around the working directory.
+func projectRootArg(pos []string) (string, error) {
+	dir := "."
+	if len(pos) == 1 {
+		dir = pos[0]
+	}
+	return controller.FindRoot(dir)
+}
+
+func cmdSync(args []string) int {
+	fs := newFlags("sync")
+	host := fs.String("host", "", "only this worker (default: every paired worker)")
+	pos, err := parseInterleaved(fs, args)
+	if err != nil || len(pos) > 1 {
+		fmt.Fprintln(os.Stderr, "usage: workfarm sync [--host <name>] [<project folder>]")
+		return exitUsage
+	}
+	root, err := projectRootArg(pos)
+	if err != nil {
+		return fail(exitUsage, "%v", err)
+	}
+	c, code := newController()
+	if c == nil {
+		return code
+	}
+	var hosts []trust.Host
+	if *host != "" {
+		h, err := c.Hosts.Find(*host)
+		if err != nil {
+			return fail(exitUsage, "%v", err)
+		}
+		hosts = []trust.Host{h}
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	res, err := c.Sync(ctx, root, hosts)
+	if err != nil {
+		return fail(exitInternal, "%v", err)
+	}
+	failed := 0
+	for _, r := range res {
+		if r.Err != nil {
+			fmt.Fprintf(os.Stderr, "workfarm: %s: %v\n", r.Host.Name, r.Err)
+			failed++
+		}
+	}
+	if failed == len(res) {
+		return exitTransport
+	}
+	return 0
+}
+
+func cmdWatch(args []string) int {
+	fs := newFlags("watch")
+	idle := fs.Duration("idle", 0, "stop after this long without a change (default: never)")
+	stopIt := fs.Bool("stop", false, "stop the project's background watcher")
+	statusOnly := fs.Bool("status", false, "say whether a watcher runs for the project")
+	pos, err := parseInterleaved(fs, args)
+	if err != nil || len(pos) > 1 {
+		fmt.Fprintln(os.Stderr, "usage: workfarm watch [--idle <duration>] [--stop | --status] [<project folder>]")
+		return exitUsage
+	}
+	root, err := projectRootArg(pos)
+	if err != nil {
+		return fail(exitUsage, "%v", err)
+	}
+	c, code := newController()
+	if c == nil {
+		return code
+	}
+	if *stopIt || *statusOnly {
+		in, running := c.Watching(root)
+		if !running {
+			fmt.Println("No watcher runs for", root)
+			return 0
+		}
+		if *statusOnly {
+			fmt.Printf("A watcher runs for %s (pid %d, since %s); log: %s\n", root, in.PID, in.Started.Local().Format("Jan 02 15:04"), in.Log)
+			return 0
+		}
+		p, err := os.FindProcess(in.PID)
+		if err == nil {
+			err = p.Kill()
+		}
+		if err != nil {
+			return fail(exitInternal, "stop the watcher (pid %d): %v", in.PID, err)
+		}
+		fmt.Println("Stopped the watcher for", root)
+		return 0
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	if err := c.Watch(ctx, controller.WatchOptions{Root: root, Idle: *idle}); err != nil {
+		if errors.Is(err, controller.ErrWatching) {
+			in, _ := c.Watching(root)
+			return fail(1, "%v (pid %d)", err, in.PID)
+		}
+		return fail(exitInternal, "%v", err)
+	}
+	return 0
 }
 
 // runFailure reports a run or attach that did not see its job end. A job
@@ -385,8 +522,8 @@ func cmdPair(args []string) int {
 	if err != nil {
 		return exitUsage
 	}
-	if len(pos) != 1 {
-		return fail(exitUsage, "pair: give the worker's address, e.g. workfarm pair 192.168.1.20")
+	if len(pos) > 1 {
+		return fail(exitUsage, "pair: give one worker, by its address or the name it announces")
 	}
 	c, code := newController()
 	if c == nil {
@@ -394,9 +531,112 @@ func cmdPair(args []string) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	if _, err := c.Pair(ctx, controller.PairOptions{Address: withPort(pos[0]), Name: *name, Timeout: *timeout}); err != nil {
+	addr := ""
+	if len(pos) == 1 {
+		addr = withPort(pos[0])
+	}
+	// No address, or a bare name: look for unpaired workers on the network.
+	if len(pos) == 0 || (!strings.ContainsAny(pos[0], ".:") && !looksLikeIP(pos[0])) {
+		f, err := pickUnpaired(ctx, c, pos)
+		if err != nil {
+			if len(pos) == 0 {
+				return fail(exitUsage, "%v", err)
+			}
+			// Not announced: maybe a host name the resolver knows.
+		} else {
+			addr = f.Address()
+			if *name == "" {
+				*name = f.Instance
+			}
+		}
+	}
+	if _, err := c.Pair(ctx, controller.PairOptions{Address: addr, Name: *name, Timeout: *timeout}); err != nil {
 		return fail(1, "%v", err)
 	}
+	return 0
+}
+
+func looksLikeIP(s string) bool { return net.ParseIP(s) != nil }
+
+// pickUnpaired finds the one unpaired worker on the network, or the one
+// announcing the name given.
+func pickUnpaired(ctx context.Context, c *controller.Controller, pos []string) (discovery.Found, error) {
+	found, err := c.Discover(ctx)
+	if err != nil {
+		return discovery.Found{}, fmt.Errorf("looking for workers on the network: %v; give the worker's address", err)
+	}
+	hosts, _ := c.Hosts.List()
+	paired := map[string]bool{}
+	for _, h := range hosts {
+		paired[strings.ToLower(h.Fingerprint)] = true
+	}
+	var open []discovery.Found
+	for _, f := range found {
+		if len(pos) == 1 {
+			if strings.EqualFold(f.Instance, pos[0]) {
+				return f, nil
+			}
+			continue
+		}
+		if !paired[f.Record.ID] {
+			open = append(open, f)
+		}
+	}
+	switch {
+	case len(pos) == 1:
+		return discovery.Found{}, fmt.Errorf("no worker announces itself as %q", pos[0])
+	case len(open) == 1:
+		return open[0], nil
+	case len(open) == 0:
+		return discovery.Found{}, errors.New("found no unpaired worker on the network (mDNS may be blocked): give the worker's address, e.g. workfarm pair 192.168.1.20")
+	}
+	var names []string
+	for _, f := range open {
+		names = append(names, fmt.Sprintf("%s (%s)", f.Instance, f.Address()))
+	}
+	return discovery.Found{}, fmt.Errorf("several unpaired workers: %s; name one, e.g. workfarm pair %s", strings.Join(names, ", "), open[0].Instance)
+}
+
+// cmdDiscover lists the workers announcing themselves on the network.
+func cmdDiscover(args []string) int {
+	if len(args) != 0 {
+		return fail(exitUsage, "discover takes no arguments")
+	}
+	c, code := newController()
+	if c == nil {
+		return code
+	}
+	found, err := c.Discover(context.Background())
+	if err != nil {
+		return fail(exitInternal, "%v", err)
+	}
+	if len(found) == 0 {
+		fmt.Println("No workers announced themselves. On networks without multicast, pair by address.")
+		return 0
+	}
+	hosts, _ := c.Hosts.List()
+	tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "NAME\tADDRESS\tID\tVERSION\tCORES\tRAM\tFREE DISK\tGPU\tQUEUE\tPAIRED AS")
+	for _, f := range found {
+		r := f.Record
+		as := "-"
+		for _, h := range hosts {
+			if strings.EqualFold(h.Fingerprint, r.ID) {
+				as = h.Name
+			}
+		}
+		q := strconv.Itoa(r.Queue)
+		if r.Queue < 0 {
+			q = fmt.Sprintf("%d jobs", r.Jobs)
+		}
+		gpu := r.GPU
+		if gpu == "" {
+			gpu = "-"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%.0f GB\t%.0f GB\t%s\t%s\t%s\n", f.Instance, f.Address(), identity.Short(r.ID),
+			r.Version, r.Cores, r.RAMGB, r.DiskFreeGB, gpu, q, as)
+	}
+	tw.Flush()
 	return 0
 }
 

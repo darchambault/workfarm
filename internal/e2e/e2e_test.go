@@ -78,11 +78,25 @@ func newRig(t *testing.T) *rig {
 		t.Skip("git not on PATH")
 	}
 	root := t.TempDir()
-	workerRoot := filepath.Join(root, "worker")
+	addr, dtrust := startDaemon(t, filepath.Join(root, "worker"))
+	c, err := controller.New(filepath.Join(root, "ctrl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.NoDiscovery = true
+	r := &rig{t: t, root: root, addr: addr, dtrust: dtrust,
+		ctrl: c, out: &bytes.Buffer{}, errs: &bytes.Buffer{}}
+	c.Out, c.Err = r.out, r.errs
+	return r
+}
+
+// startDaemon runs a daemon on loopback with its data under workerRoot.
+func startDaemon(t *testing.T, workerRoot string) (string, trust.Daemon) {
+	t.Helper()
 	d, err := daemon.New(daemon.Config{
 		Home: home.Daemon(workerRoot), RootHome: workerRoot,
 		Workgate: bin.workgate, Exe: bin.workfarm,
-		Log: log.New(io.Discard, "", 0),
+		Log: log.New(io.Discard, "", 0), NoAnnounce: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -94,22 +108,19 @@ func newRig(t *testing.T) *rig {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	go d.ServeListener(ctx, lis)
-
-	c, err := controller.New(filepath.Join(root, "ctrl"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	r := &rig{t: t, root: root, addr: lis.Addr().String(), dtrust: trust.Daemon{Dir: home.Daemon(workerRoot)},
-		ctrl: c, out: &bytes.Buffer{}, errs: &bytes.Buffer{}}
-	c.Out, c.Err = r.out, r.errs
-	return r
+	return lis.Addr().String(), trust.Daemon{Dir: home.Daemon(workerRoot)}
 }
 
 // pair pairs c with the daemon, approving on the worker side.
 func (r *rig) pair(c *controller.Controller, name string) error {
+	return pairWith(c, r.addr, r.dtrust, name)
+}
+
+// pairWith pairs c with the daemon at addr, approving on the worker side.
+func pairWith(c *controller.Controller, addr string, dt trust.Daemon, name string) error {
 	done := make(chan error, 1)
 	go func() {
-		_, err := c.Pair(context.Background(), controller.PairOptions{Address: r.addr, Name: name, Timeout: 20 * time.Second})
+		_, err := c.Pair(context.Background(), controller.PairOptions{Address: addr, Name: name, Timeout: 20 * time.Second})
 		done <- err
 	}()
 	deadline := time.Now().Add(15 * time.Second)
@@ -119,8 +130,8 @@ func (r *rig) pair(c *controller.Controller, name string) error {
 			return err
 		default:
 		}
-		if rs, _ := r.dtrust.Requests(); len(rs) > 0 {
-			if _, err := r.dtrust.Approve(rs[0].Code); err != nil {
+		if rs, _ := dt.Requests(); len(rs) > 0 {
+			if _, err := dt.Approve(rs[0].Code); err != nil {
 				return err
 			}
 			return <-done
@@ -323,6 +334,7 @@ func TestUnpairedControllerIsDropped(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	other.NoDiscovery = true
 	h, _ := r.ctrl.Hosts.Find("loop")
 	if _, err := other.Connect(context.Background(), h); err == nil {
 		t.Fatal("an unpaired controller connected")

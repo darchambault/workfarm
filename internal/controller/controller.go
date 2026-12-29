@@ -35,6 +35,9 @@ type Controller struct {
 	// Err receives workfarm's own messages; job output goes to Out.
 	Err io.Writer
 	Out io.Writer
+	// NoDiscovery keeps the controller off mDNS: no browsing for moved
+	// hosts or unpaired workers.
+	NoDiscovery bool
 }
 
 // New loads (or creates) the controller identity under dir.
@@ -86,7 +89,30 @@ func isTransport(err error) bool {
 }
 
 // Connect dials a paired host and checks that both speak a common protocol.
+// If the saved address does not answer, it looks for the host on the
+// network and, when its pinned certificate answers at a new address, saves
+// that address.
 func (c *Controller) Connect(ctx context.Context, h trust.Host) (*Conn, error) {
+	conn, err := c.connect(ctx, h)
+	var te *TransportError
+	if err == nil || !errors.As(err, &te) || ctx.Err() != nil {
+		return conn, err
+	}
+	moved, ok := c.relocate(ctx, h)
+	if !ok {
+		return nil, err
+	}
+	conn, err2 := c.connect(ctx, moved)
+	if err2 != nil {
+		return nil, err
+	}
+	if perr := c.Hosts.Put(moved); perr == nil {
+		c.say("%s moved from %s to %s; saved the new address", h.Name, h.Address, moved.Address)
+	}
+	return conn, nil
+}
+
+func (c *Controller) connect(ctx context.Context, h trust.Host) (*Conn, error) {
 	cc, err := transport.Dial(h.Address, transport.ClientTLS(c.ID, h.Fingerprint, nil))
 	if err != nil {
 		return nil, &TransportError{err}

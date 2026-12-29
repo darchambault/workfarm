@@ -217,3 +217,39 @@ message ListJobsRequest {
 message ListJobsResponse {
   repeated JobInfo jobs = 1;
 }
+
+// Worker reports what the worker has and how busy it is.
+service Worker {
+  rpc Status(WorkerStatusRequest) returns (WorkerStatus);
+}
+
+message WorkerStatusRequest {
+  string source_path = 1;            // the project, to name its working copy
+  repeated string resources = 2;     // extra resources a job would take
+}
+
+message ResourceQueue {
+  string resource = 1;
+  int32 running = 2;
+  int32 waiting = 3;
+}
+
+message WorkerStatus {
+  string version = 1;
+  string os = 2;
+  string arch = 3;
+  int32 cores = 4;
+  int32 busy_percent = 5;            // -1: unknown
+  uint64 ram_total_mb = 6;
+  uint64 ram_free_mb = 7;
+  uint64 disk_free_mb = 8;
+  repeated string gpus = 9;
+  // Queue of the working copy and the resources asked about. When
+  // queue_complete is false, workgate could not say, and the counts are
+  // only workfarm's own jobs.
+  repeated ResourceQueue queues = 10;
+  bool queue_complete = 11;
+  string work_slug = 12;
+  int32 jobs_running = 13;           // workfarm jobs holding their resources
+  int32 jobs_queued = 14;            // workfarm jobs waiting in workgate
+}

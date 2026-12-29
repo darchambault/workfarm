@@ -9,6 +9,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -214,4 +215,39 @@ func CleanRel(p string) (string, error) {
 		}
 	}
 	return p, nil
+}
+
+// Machine is what a worker has, as far as requirements go.
+type Machine struct {
+	RAMTotalMB uint64
+	GPUs       int
+}
+
+// Missing lists what the machine lacks to run this entry; empty means it
+// fits. Unity, its modules and toolchains are matched in a later milestone
+// and refused for now when named.
+func (a Allow) Missing(m Machine) []string {
+	var out []string
+	ram := a.MinRAMGB
+	if a.Requires.MinRAMGB > ram {
+		ram = a.Requires.MinRAMGB
+	}
+	// Allow a little under the round number: some machines report a few
+	// MB less than the installed size.
+	if ram > 0 && m.RAMTotalMB+256 < uint64(ram)*1024 {
+		out = append(out, fmt.Sprintf("%d GB of RAM (it has %.1f GB)", ram, float64(m.RAMTotalMB)/1024))
+	}
+	if (a.Requires.GPU || slices.Contains(a.Resources, "gpu")) && m.GPUs == 0 {
+		out = append(out, "a GPU")
+	}
+	if a.Requires.Unity != "" {
+		out = append(out, "Unity "+a.Requires.Unity+" (Unity workers are not supported yet)")
+	}
+	for _, mod := range a.Requires.UnityModules {
+		out = append(out, "the Unity "+mod+" module (not detected yet)")
+	}
+	for _, t := range a.Requires.Toolchains {
+		out = append(out, "the "+t+" toolchain (not detected yet)")
+	}
+	return out
 }

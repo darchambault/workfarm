@@ -18,6 +18,7 @@ import (
 	"github.com/darchambault/workfarm/internal/manifest"
 	"github.com/darchambault/workfarm/internal/project"
 	"github.com/darchambault/workfarm/internal/store"
+	"github.com/darchambault/workfarm/internal/trust"
 	"github.com/darchambault/workfarm/internal/wfpb"
 )
 
@@ -46,6 +47,9 @@ type RunOptions struct {
 	Pulls   []string // extra pull paths
 	Command []string
 	Detach  bool // return once the job is queued
+	// AfterSend, if set, is called once the worker has every file, with
+	// the project root: the CLI starts background sync there.
+	AfterSend func(root string)
 }
 
 // RunResult is how a run ended.
@@ -74,7 +78,8 @@ func (c *Controller) Run(ctx context.Context, o RunOptions) (*RunResult, error) 
 	if err != nil {
 		return nil, err
 	}
-	if _, ok := cfg.Match(o.Command); !ok {
+	entry, ok := cfg.Match(o.Command)
+	if !ok {
 		return nil, fmt.Errorf("command is not allowlisted in %s: add an [[allow]] entry that matches it", filepath.Join(root, project.FileName))
 	}
 	for _, p := range o.Pulls {
@@ -82,30 +87,22 @@ func (c *Controller) Run(ctx context.Context, o RunOptions) (*RunResult, error) 
 			return nil, fmt.Errorf("--pull: %w", err)
 		}
 	}
-	host, err := c.Hosts.Find(o.Host)
-	if err != nil {
+	var host trust.Host
+	if o.Host == "auto" {
+		h, cands, err := c.Choose(ctx, root, *entry)
+		c.reportChoice(cands)
+		if err != nil {
+			return nil, err
+		}
+		host = h
+	} else if host, err = c.Hosts.Find(o.Host); err != nil {
 		return nil, err
 	}
 
-	// Snapshot.
-	start := time.Now()
-	files, src, err := manifest.FileSet(root, cfg)
+	snap, src, err := c.snapshot(root, cfg, true)
 	if err != nil {
 		return nil, err
 	}
-	cache := manifest.OpenCache(filepath.Join(c.Home, "cache", cacheName(root)))
-	snap, err := manifest.Hash(root, files, cache)
-	if err != nil {
-		return nil, err
-	}
-	if err := cache.Save(files); err != nil {
-		c.say("warning: could not save the hash cache: %v", err)
-	}
-	var total int64
-	for _, f := range snap.Files {
-		total += f.Size
-	}
-	c.say("snapshot: %d files, %s, in %s", len(snap.Files), execjob.Bytes(total), time.Since(start).Round(time.Millisecond))
 
 	conn, err := c.Connect(ctx, host)
 	if err != nil {
@@ -115,6 +112,9 @@ func (c *Controller) Run(ctx context.Context, o RunOptions) (*RunResult, error) 
 
 	if err := c.sendSnapshot(ctx, conn, root, snap); err != nil {
 		return nil, err
+	}
+	if o.AfterSend != nil {
+		o.AfterSend(root)
 	}
 
 	pulls := make([]string, len(o.Pulls))
@@ -150,6 +150,64 @@ func (c *Controller) Run(ctx context.Context, o RunOptions) (*RunResult, error) 
 		return res, &TransportError{fmt.Errorf("lost the connection to %s; job %s keeps running there: %w", host.Name, sub.JobId, err)}
 	}
 	return c.finish(ctx, conn, res, end, root, nil), nil
+}
+
+// snapshot hashes the project's file set, through the hash cache.
+func (c *Controller) snapshot(root string, cfg *project.Config, report bool) (*wfpb.Manifest, manifest.Source, error) {
+	start := time.Now()
+	files, src, err := manifest.FileSet(root, cfg)
+	if err != nil {
+		return nil, src, err
+	}
+	cache := manifest.OpenCache(filepath.Join(c.Home, "cache", cacheName(root)))
+	snap, err := manifest.Hash(root, files, cache)
+	if err != nil {
+		return nil, src, err
+	}
+	if err := cache.Save(files); err != nil {
+		c.say("warning: could not save the hash cache: %v", err)
+	}
+	if report {
+		var total int64
+		for _, f := range snap.Files {
+			total += f.Size
+		}
+		c.say("snapshot: %d files, %s, in %s", len(snap.Files), execjob.Bytes(total), time.Since(start).Round(time.Millisecond))
+	}
+	return snap, src, nil
+}
+
+// reportChoice says which worker --host auto took, and why the others lost.
+func (c *Controller) reportChoice(cands []Candidate) {
+	if len(cands) < 2 {
+		for _, cd := range cands {
+			if cd.Chosen {
+				c.say("host auto: %s (%s)", cd.Host.Name, describe(cd))
+			}
+		}
+		return
+	}
+	for _, cd := range cands {
+		mark := "  "
+		if cd.Chosen {
+			mark = "->"
+		}
+		c.say("host auto: %s %s: %s", mark, cd.Host.Name, describe(cd))
+	}
+}
+
+func describe(cd Candidate) string {
+	switch {
+	case cd.Err != nil:
+		return fmt.Sprintf("unreachable (%v)", cd.Err)
+	case len(cd.Lacks) > 0:
+		return "lacks " + strings.Join(cd.Lacks, ", ")
+	}
+	q := fmt.Sprintf("%d in its queue", cd.Queue)
+	if !cd.Status.QueueComplete {
+		q = fmt.Sprintf("%d workfarm jobs in its queue", cd.Queue)
+	}
+	return fmt.Sprintf("%s, %.1f of %d cores free", q, cd.Free, cd.Status.Cores)
 }
 
 // shortID is the part of a job id that is enough to name it: the random

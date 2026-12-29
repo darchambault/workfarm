@@ -4,9 +4,9 @@ Run heavy jobs (Unity test suites and Unity player builds) on another computer o
 
 You run `workfarm` on your own machine (the controller). It ships the project's files to a daemon on the worker and runs the job there under the worker's own [workgate](https://github.com/darchambault/workgate) queue. Live output and the exit code come back as if the job ran locally.
 
-The daemon pairs once with mutual TLS, keeps a warm working copy per source folder, and (in later milestones) finds itself on the network and updates itself from the controller with signed releases.
+The daemon announces itself on the network, pairs once with mutual TLS, and keeps a warm working copy per source folder. The controller keeps that copy current in the background, so a run usually has nothing left to send. Self-update from the controller with signed releases comes in a later milestone.
 
-Status: milestone 2 of 6 (jobs that outlive the connection). Discovery, self-update, Unity requirements and incremental player pulls come next.
+Status: milestone 3 of 6 (discovery and background sync). Self-update, Unity requirements and incremental player pulls come next.
 
 ## Quick start
 
@@ -19,7 +19,8 @@ workfarm daemon                 # listens on TCP 47820
 On your machine:
 
 ```sh
-workfarm pair 192.168.1.20      # prints a code such as Q3JD-RLTA
+workfarm pair                   # finds the unpaired worker on the network, prints a code such as Q3JD-RLTA
+workfarm pair 192.168.1.20      # or by address, where multicast does not reach
 ```
 
 Back on the worker, check the code and approve it:
@@ -44,21 +45,28 @@ workfarm attach 6af71e          # replay the log from the start, follow it, pull
 workfarm cancel 6af71e          # stop it; a queued job leaves the queue
 ```
 
+`--host auto` picks the worker for you: among paired workers that answer and have what the `[[allow]]` entry requires (`min_ram_gb`, a GPU), the one with the shortest workgate queue on the job's working copy and resources, then the most free cores. It prints how it weighed each one. A worker named with `--host` that lacks a requirement refuses the job and says what is missing.
+
+Background sync: after a run, the controller leaves a `workfarm watch` running for the project. It watches the folder and, a moment after files stop changing, sends every paired worker what it lacks, so the next run starts at once. It stops after 8 hours without a change; `workfarm watch --stop` ends it sooner, and `WORKFARM_WATCH=0` keeps `run` from starting one. Writes under `.git`, `.workfarm` and preserve folders are ignored.
+
 A job is named by its id (`20261227-145838-6af71e`) or its last six characters. `attach` exits with the job's exit code, and 130 for a canceled job. Each run, attach and `results` also saves the whole log as `.workfarm/results/<host>/<job>.log`.
 
 ## Commands
 
 ```text
 Controller:
-  workfarm pair <address>[:port] [--name <name>]
+  workfarm pair [<address>[:port] | <name>] [--name <name>]
+  workfarm discover           workers announcing themselves, paired or not
   workfarm hosts
   workfarm unpair <name>
-  workfarm run [--host <name>] [--detach] [--pull <path>]... -- <command> [args...]
+  workfarm run [--host <name>|auto] [--detach] [--pull <path>]... -- <command> [args...]
   workfarm attach <job>       replay the log, follow it to the end, pull results
   workfarm logs <job>         print the log so far
   workfarm cancel <job>       stop a queued or running job
   workfarm jobs [--host <name>] [--limit <n>]
   workfarm results <job>      pull an ended job's results and log (lost jobs too)
+  workfarm sync [--host <name>]  send the project's changes now
+  workfarm watch [--idle <d>] [--stop | --status]
 
 Worker:
   workfarm daemon [--listen <addr>] [--workgate <path>] [--stay-awake]
@@ -69,6 +77,10 @@ Worker:
 Either:
   workfarm id | workfarm version
 ```
+
+Discovery is mDNS/DNS-SD: each daemon announces `_workfarm._tcp` with a TXT record of its id (certificate fingerprint), version, protocol range, OS, cores, RAM, free disk, GPU and queue length. It only says where a daemon is and what it has. Trust still comes from pairing alone: every connection checks the pinned certificate, so a forged announcement leads nowhere. When a paired worker's saved address stops answering, the controller looks for its certificate on the network and saves the new address. The daemon needs UDP 5353 open to be found. Where multicast does not reach (other subnets, VPNs, Wi-Fi with client isolation), pair by address.
+
+Queue lengths come from `workgate status --json`. With a workgate too old to have it, a worker counts only its own workfarm jobs, and says so.
 
 ## workfarm.toml
 
