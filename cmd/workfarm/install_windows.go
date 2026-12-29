@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/darchambault/workfarm/internal/awake"
 	"github.com/darchambault/workfarm/internal/daemon"
 	"github.com/darchambault/workfarm/internal/fsutil"
 	"github.com/darchambault/workfarm/internal/home"
@@ -29,6 +30,9 @@ func cmdInstall(args []string) int {
 	if pos, err := parseInterleaved(fs, args); err != nil || len(pos) != 0 {
 		return fail(exitUsage, "install --release-key <file>.pub [--workgate <path>] [--stay-awake] [--no-firewall]")
 	}
+	// Moving from a running daemon to the launcher must not let the
+	// machine sleep in between.
+	defer awake.Hold()()
 	r := root()
 	local := os.Getenv("LOCALAPPDATA")
 	if local == "" {
@@ -89,7 +93,7 @@ func cmdInstall(args []string) int {
 		largs = append(largs, "--", "--workgate", psQuote(*wg))
 	}
 	script := fmt.Sprintf(`$ErrorActionPreference = 'Stop'
-$user = "$env:USERDOMAIN\$env:USERNAME"
+$user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 $a = New-ScheduledTaskAction -Execute %s -Argument %s -WorkingDirectory %s
 $t = New-ScheduledTaskTrigger -AtLogOn -User $user
 $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit 0 -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances Parallel
