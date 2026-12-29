@@ -1,0 +1,15 @@
+package wgstatus
+
+import "testing"
+
+func TestParseText(t *testing.T) {
+	text := "RESOURCE: proj-a\r\n\r\nWAITING\r\n  d90c03   pid 48464  03:26    P3  a [b]\r\n           \"label\"\r\n           also waits for: gpu\r\n  008f57   pid 26216  03:18    P3  a [b]\r\n\r\nRESOURCE: gpu\r\n\r\nRUNNING\r\n  f8dd55   pid 87416  10:33    P3  c [d]\r\n"
+	q := ParseText([]byte(text))
+	if q["proj-a"] != (Queue{Waiting: 2}) || q["gpu"] != (Queue{Running: 1}) {
+		t.Errorf("parsed %+v", q)
+	}
+	j, ok := ParseJSON([]byte(`{"resources":[{"resource":"GPU","running":[{}],"waiting":[{},{}]}]}`))
+	if !ok || j["gpu"] != (Queue{Running: 1, Waiting: 2}) {
+		t.Errorf("json %+v", j)
+	}
+}

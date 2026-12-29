@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strconv"
@@ -49,7 +50,7 @@ On your machine (the controller):
   workfarm discover                                workers announcing themselves on the network
   workfarm hosts                                   list paired workers
   workfarm unpair <name>                           forget a worker
-  workfarm run [--host <name>|auto] [--detach] [--pull <path>]... -- <command> [args...]
+  workfarm run [--host <name>|local|auto] [--detach] [--pull <path>]... -- <command> [args...]
   workfarm attach <job>                            replay a job's log, follow it, pull its results
   workfarm logs <job>                              print a job's log so far
   workfarm cancel <job>                            stop a queued or running job
@@ -207,7 +208,7 @@ func parseInterleaved(fs *flag.FlagSet, args []string) ([]string, error) {
 
 func cmdRun(args []string) int {
 	fs := newFlags("run")
-	host := fs.String("host", "", "worker to run on, or auto to pick the least busy one that fits (default: the only paired worker)")
+	host := fs.String("host", "", "worker to run on, local for this machine, or auto to pick the least busy machine that fits, this one included (default: the only paired worker)")
 	detach := fs.Bool("detach", false, "return as soon as the job is queued")
 	var pulls multiFlag
 	fs.Var(&pulls, "pull", "path in the project to bring back after the job (repeatable)")
@@ -221,6 +222,9 @@ func cmdRun(args []string) int {
 	c, code := newController()
 	if c == nil {
 		return code
+	}
+	if wg, err := exec.LookPath("workgate"); err == nil {
+		c.LocalWorkgate = wg
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()

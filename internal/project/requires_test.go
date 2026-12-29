@@ -53,3 +53,19 @@ func TestResolveUnity(t *testing.T) {
 		t.Error("an unknown module was accepted")
 	}
 }
+
+func TestLocalResource(t *testing.T) {
+	c := &Config{}
+	for in, want := range map[string]string{
+		`D:\Projects\airport`: "d-projects-airport",
+		`D:\Projects\airport\.claude\worktrees\workfarm-config\`: "d-projects-airport-claude-worktrees-workfarm-config",
+	} {
+		if got := c.LocalResource(in); got != want {
+			t.Errorf("LocalResource(%s) = %s, want %s", in, got, want)
+		}
+	}
+	c.Local.Resource = "mine"
+	if c.LocalResource(`D:\x`) != "mine" {
+		t.Error("[local] resource ignored")
+	}
+}

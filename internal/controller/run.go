@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -89,11 +90,17 @@ func (c *Controller) Run(ctx context.Context, o RunOptions) (*RunResult, error) 
 		}
 	}
 	var host trust.Host
+	if o.Host == LocalHost {
+		return c.runLocal(ctx, root, cfg, entry, o)
+	}
 	if o.Host == "auto" {
-		h, cands, err := c.Choose(ctx, root, *entry)
+		h, cands, err := c.Choose(ctx, root, cfg, *entry, c.localEnabled(cfg) && !o.Detach)
 		c.reportChoice(cands)
 		if err != nil {
 			return nil, err
+		}
+		if h.Name == LocalHost && slices.ContainsFunc(cands, func(cd Candidate) bool { return cd.Local && cd.Chosen }) {
+			return c.runLocal(ctx, root, cfg, entry, o)
 		}
 		host = h
 	} else if host, err = c.Hosts.Find(o.Host); err != nil {

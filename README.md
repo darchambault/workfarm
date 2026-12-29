@@ -47,7 +47,9 @@ workfarm attach 6af71e          # replay the log from the start, follow it, pull
 workfarm cancel 6af71e          # stop it; a queued job leaves the queue
 ```
 
-`--host auto` picks the worker for you: among paired workers that answer and have what the `[[allow]]` entry requires (`min_ram_gb`, a GPU, a Unity editor and its modules, a toolchain), the one with the shortest workgate queue on the job's working copy and resources, then the most free cores. It prints how it weighed each one. A worker named with `--host` that lacks a requirement refuses the job and says what is missing.
+`--host auto` picks the machine for you: among paired workers that answer and have what the `[[allow]]` entry requires (`min_ram_gb`, a GPU, a Unity editor and its modules, a toolchain), and this machine itself when workgate is on its PATH, the one with the shortest workgate queue on the job's working copy and resources, then the most free cores. On a tie a worker wins. It prints how it weighed each one. A worker named with `--host` that lacks a requirement refuses the job and says what is missing.
+
+`--host local` runs the allowed command here, in the project folder itself, as `workgate run <folder resource>[,resources] -- <command>`: nothing is sent, the results stay where the command writes them, and the prepare hook (which readies a worker) does not run. The folder's resource is its full path, lower-cased, with every run of other characters turned into a hyphen (`D:\Projects\airport` is `d-projects-airport`), or `[local] resource` in `workfarm.toml`; `[local] auto = false` keeps `--host auto` from choosing this machine for that project.
 
 Background sync: after a run, the controller leaves a `workfarm watch` running for the project. It watches the folder and, a moment after files stop changing, sends every paired worker what it lacks, so the next run starts at once. It stops after 8 hours without a change; `workfarm watch --stop` ends it sooner, and `WORKFARM_WATCH=0` keeps `run` from starting one. Writes under `.git`, `.workfarm` and preserve folders are ignored.
 
@@ -61,7 +63,7 @@ Controller:
   workfarm discover           workers announcing themselves, paired or not
   workfarm hosts
   workfarm unpair <name>
-  workfarm run [--host <name>|auto] [--detach] [--pull <path>]... -- <command> [args...]
+  workfarm run [--host <name>|local|auto] [--detach] [--pull <path>]... -- <command> [args...]
   workfarm attach <job>       replay the log, follow it to the end, pull results
   workfarm logs <job>         print the log so far
   workfarm cancel <job>       stop a queued or running job

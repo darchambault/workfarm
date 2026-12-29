@@ -25,7 +25,34 @@ type Config struct {
 	Prepare Prepare `toml:"prepare"`
 	Outputs Outputs `toml:"outputs"`
 	Allow   []Allow `toml:"allow"`
+	Local   Local   `toml:"local"`
 }
+
+// Local controls running an allowed command on the controller itself
+// (--host local, or --host auto choosing it).
+type Local struct {
+	// Resource is the workgate resource that serializes heavy work in this
+	// folder; the default is the folder's full path, lower-cased, with
+	// every run of characters outside [a-z0-9] turned into one hyphen.
+	Resource string `toml:"resource"`
+	// Auto false keeps --host auto from choosing this machine.
+	Auto *bool `toml:"auto"`
+}
+
+// LocalResource is the workgate resource for running in root itself.
+func (c *Config) LocalResource(root string) string {
+	if c.Local.Resource != "" {
+		return c.Local.Resource
+	}
+	full := strings.ToLower(strings.TrimRight(filepath.Clean(root), `\/`))
+	slug := strings.Trim(nonSlug.ReplaceAllString(full, "-"), "-")
+	if len(slug) > 64 {
+		slug = strings.TrimLeft(slug[len(slug)-64:], "-")
+	}
+	return slug
+}
+
+var nonSlug = regexp.MustCompile(`[^a-z0-9]+`)
 
 // Files refines the file set.
 type Files struct {
@@ -105,6 +132,9 @@ func Load(root string) (*Config, error) {
 }
 
 func (c *Config) validate() error {
+	if c.Local.Resource != "" && !resourceName.MatchString(c.Local.Resource) {
+		return fmt.Errorf("[local] resource: invalid resource name %q", c.Local.Resource)
+	}
 	for _, g := range append(append(append([]string{}, c.Files.Include...), c.Files.Exclude...), c.Files.Preserve...) {
 		if !doublestar.ValidatePattern(g) {
 			return fmt.Errorf("invalid glob %q", g)

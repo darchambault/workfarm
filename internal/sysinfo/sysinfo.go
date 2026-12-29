@@ -80,3 +80,18 @@ func (l *loadSampler) get() int {
 	defer l.mu.Unlock()
 	return l.pct
 }
+
+// SampleBusy measures processor load over d, for a caller that cannot wait
+// for the background sampler's first reading; -1 if unknown.
+func SampleBusy(d time.Duration) int {
+	idle0, total0, ok := readCPUTimes()
+	if !ok {
+		return -1
+	}
+	time.Sleep(d)
+	idle1, total1, ok := readCPUTimes()
+	if !ok || total1 <= total0 {
+		return -1
+	}
+	return max(0, min(100, int(100-100*(idle1-idle0)/(total1-total0))))
+}

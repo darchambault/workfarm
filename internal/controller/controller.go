@@ -40,6 +40,9 @@ type Controller struct {
 	NoDiscovery bool
 	// NoUpdates keeps the controller from offering its releases to workers.
 	NoUpdates bool
+	// LocalWorkgate is this machine's workgate, for --host local and for
+	// --host auto to weigh this machine too; empty disables both.
+	LocalWorkgate string
 }
 
 // New loads (or creates) the controller identity under dir.

@@ -12,6 +12,7 @@ import (
 
 	"github.com/darchambault/workfarm/internal/discovery"
 	"github.com/darchambault/workfarm/internal/project"
+	"github.com/darchambault/workfarm/internal/sysinfo"
 	"github.com/darchambault/workfarm/internal/tooling"
 	"github.com/darchambault/workfarm/internal/trust"
 	"github.com/darchambault/workfarm/internal/wfpb"
@@ -55,6 +56,7 @@ type Candidate struct {
 	Queue  int      // workloads running or waiting on the job's resources
 	Free   float64  // free cores
 	Chosen bool
+	Local  bool // this machine, run in the project folder itself
 }
 
 // ErrNoWorker means no paired worker can take the job.
@@ -64,13 +66,20 @@ var ErrNoWorker = errors.New("no paired worker can run this job")
 // answer and meet its requirements, the shortest workgate queue on the job's
 // resources, then the most free cores. It returns every candidate, for the
 // report.
-func (c *Controller) Choose(ctx context.Context, root string, entry project.Allow) (trust.Host, []Candidate, error) {
+//
+// With local set, this machine is weighed too, by the same measures; on a
+// tie a worker wins, since sending the work away is the point.
+func (c *Controller) Choose(ctx context.Context, root string, cfg *project.Config, entry project.Allow, local bool) (trust.Host, []Candidate, error) {
 	hosts, err := c.Hosts.List()
 	if err != nil {
 		return trust.Host{}, nil, err
 	}
-	if len(hosts) == 0 {
+	if len(hosts) == 0 && !local {
 		return trust.Host{}, nil, errors.New("no worker is paired yet: run `workfarm pair`")
+	}
+	busy := make(chan int, 1)
+	if local {
+		go func() { busy <- sysinfo.SampleBusy(time.Second) }()
 	}
 	entry, err = entry.ResolveUnity(func(rel string) ([]byte, error) {
 		return os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
@@ -112,6 +121,9 @@ func (c *Controller) Choose(ctx context.Context, root string, entry project.Allo
 	}
 	for range hosts {
 		<-done
+	}
+	if local {
+		cands = append(cands, c.localCandidate(root, cfg, entry, <-busy))
 	}
 	var fit []*Candidate
 	for i := range cands {

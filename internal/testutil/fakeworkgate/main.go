@@ -1,6 +1,8 @@
 // Command fakeworkgate stands in for workgate in tests: it accepts
 // `run <resources> [--label <text>] -- <command> [args...]`, prints the same
 // acquire and release lines, and runs the command, exiting with its code.
+// `status` prints the file $FAKEWORKGATE_STATUS names (nothing without
+// it), like a workgate without --json, which it refuses.
 package main
 
 import (
@@ -12,6 +14,16 @@ import (
 
 func main() {
 	args := os.Args[1:]
+	if len(args) >= 1 && args[0] == "status" {
+		if len(args) > 1 {
+			os.Exit(2)
+		}
+		if p := os.Getenv("FAKEWORKGATE_STATUS"); p != "" {
+			b, _ := os.ReadFile(p)
+			os.Stdout.Write(b)
+		}
+		return
+	}
 	if len(args) < 3 || args[0] != "run" {
 		fmt.Fprintln(os.Stderr, "fakeworkgate: usage: run <resources> [--label <text>] -- <command>")
 		os.Exit(2)
