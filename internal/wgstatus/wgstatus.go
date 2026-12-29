@@ -17,6 +17,23 @@ type Queue struct {
 	Running, Waiting int
 }
 
+// AllWorkloads is where workgate lists --block-all workloads. One running
+// or waiting there holds back every workload queued after it, whatever its
+// resources.
+const AllWorkloads = "*"
+
+// For returns the counts a new workload on resources would wait behind, one
+// per resource: its own queue plus every --block-all workload.
+func For(qs map[string]Queue, resources []string) []Queue {
+	all := qs[AllWorkloads]
+	out := make([]Queue, len(resources))
+	for i, r := range resources {
+		q := qs[strings.ToLower(r)]
+		out[i] = Queue{Running: q.Running + all.Running, Waiting: q.Waiting + all.Waiting}
+	}
+	return out
+}
+
 // Read returns the counts by lower-case resource name; ok is false when
 // workgate could not say.
 func Read(workgate string) (map[string]Queue, bool) {
@@ -67,6 +84,10 @@ func ParseText(data []byte) map[string]Queue {
 		switch {
 		case strings.HasPrefix(line, "RESOURCE:"):
 			res, section = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(line, "RESOURCE:"))), ""
+		case strings.HasPrefix(line, "ALL WORKLOADS"):
+			res, section = AllWorkloads, ""
+		case strings.HasPrefix(line, "TAG:"):
+			res, section = "tag:"+strings.ToLower(strings.TrimSpace(strings.TrimPrefix(line, "TAG:"))), ""
 		case line == "RUNNING" || line == "WAITING":
 			section = line
 		case res != "" && entryLine.MatchString(line):

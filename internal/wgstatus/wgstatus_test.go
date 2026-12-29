@@ -8,6 +8,10 @@ func TestParseText(t *testing.T) {
 	if q["proj-a"] != (Queue{Waiting: 2}) || q["gpu"] != (Queue{Running: 1}) {
 		t.Errorf("parsed %+v", q)
 	}
+	all := ParseText([]byte("ALL WORKLOADS (--block-all)\n\nRUNNING\n  aaaaaa   pid 2  00:01    P3  bench [x]\n\nRESOURCE: a\n\nWAITING\n  bbbbbb   pid 3  00:01    P3  a [b]\n"))
+	if got := For(all, []string{"A", "idle"}); got[0] != (Queue{Running: 1, Waiting: 1}) || got[1] != (Queue{Running: 1}) {
+		t.Errorf("block-all not counted: %+v from %+v", got, all)
+	}
 	j, ok := ParseJSON([]byte(`{"resources":[{"resource":"GPU","running":[{}],"waiting":[{},{}]}]}`))
 	if !ok || j["gpu"] != (Queue{Running: 1, Waiting: 2}) {
 		t.Errorf("json %+v", j)

@@ -14,6 +14,7 @@ import (
 	"github.com/darchambault/workfarm/internal/tooling"
 	"github.com/darchambault/workfarm/internal/version"
 	"github.com/darchambault/workfarm/internal/wfpb"
+	"github.com/darchambault/workfarm/internal/wgstatus"
 )
 
 type workerSvc struct {
@@ -140,14 +141,14 @@ func (d *Daemon) queues(resources []string) ([]*wfpb.ResourceQueue, bool) {
 	doc := d.queue.read(wg)
 	var out []*wfpb.ResourceQueue
 	if doc != nil {
-		for _, r := range resources {
-			q := &wfpb.ResourceQueue{Resource: r}
-			for _, x := range doc.Resources {
-				if strings.EqualFold(x.Resource, r) {
-					q.Running, q.Waiting = int32(len(x.Running)), int32(len(x.Waiting))
-				}
-			}
-			out = append(out, q)
+		// A --block-all workload ("*") holds back every workload queued
+		// after it, so it counts on each resource.
+		qs := map[string]wgstatus.Queue{}
+		for _, x := range doc.Resources {
+			qs[strings.ToLower(x.Resource)] = wgstatus.Queue{Running: len(x.Running), Waiting: len(x.Waiting)}
+		}
+		for i, q := range wgstatus.For(qs, resources) {
+			out = append(out, &wfpb.ResourceQueue{Resource: resources[i], Running: int32(q.Running), Waiting: int32(q.Waiting)})
 		}
 		return out, true
 	}

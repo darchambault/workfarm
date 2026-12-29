@@ -35,8 +35,8 @@ func (c *Controller) localStatus(resources []string, busy int) *wfpb.WorkerStatu
 	st.UnityLicensed, st.Toolchains = tl.UnityLicensed, tl.Toolchains
 	qs, ok := wgstatus.Read(c.LocalWorkgate)
 	st.QueueComplete = ok
-	for _, r := range resources {
-		q := qs[strings.ToLower(r)]
+	for i, q := range wgstatus.For(qs, resources) {
+		r := resources[i]
 		st.Queues = append(st.Queues, &wfpb.ResourceQueue{Resource: r, Running: int32(q.Running), Waiting: int32(q.Waiting)})
 	}
 	return st
