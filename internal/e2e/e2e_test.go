@@ -266,6 +266,10 @@ func TestRunEndToEnd(t *testing.T) {
 		t.Errorf("a.txt on the worker: %q", b)
 	}
 
+	if !strings.Contains(r.out.String()+r.errs.String(), "the job changed 1 files of the snapshot; the next run restores them: sub/b.txt") {
+		t.Errorf("the job's change to sub/b.txt was not reported:\n%s%s", r.errs, r.out)
+	}
+
 	// The third run must restore the job's change to sub/b.txt, and send
 	// nothing.
 	res = r.run("0")
@@ -285,6 +289,43 @@ func TestRunEndToEnd(t *testing.T) {
 	aInfo2, _ := os.Stat(filepath.Join(wc, "a.txt"))
 	if !aInfo1.ModTime().Equal(aInfo2.ModTime()) {
 		t.Errorf("unchanged a.txt was rewritten: %v -> %v", aInfo1.ModTime(), aInfo2.ModTime())
+	}
+
+	// Prune: a copy used today is not offered; one unused for 31 days is,
+	// and goes on request, side files too.
+	h, _ := r.ctrl.Hosts.Find("loop")
+	ctx := context.Background()
+	if list, err := r.ctrl.Prune(ctx, h, 30, nil); err != nil || len(list.Copies) != 0 {
+		t.Fatalf("prune listed a fresh copy: %v %v", list, err)
+	}
+	old := time.Now().Add(-31 * 24 * time.Hour)
+	for _, p := range []string{wc, wc + ".wfstate", wc + ".wfsource"} {
+		os.Chtimes(p, old, old)
+	}
+	list, err := r.ctrl.Prune(ctx, h, 30, nil)
+	if err != nil || len(list.Copies) != 1 || list.Copies[0].SizeBytes == 0 || list.Copies[0].SourcePath == "" {
+		t.Fatalf("prune list: %v %v", list, err)
+	}
+	if _, err := os.Stat(wc); err != nil {
+		t.Fatal("listing removed the copy")
+	}
+	pr, err := r.ctrl.Prune(ctx, h, 30, []string{list.Copies[0].Slug, "wf-nothing-00000000"})
+	if err != nil || len(pr.Copies) != 2 {
+		t.Fatalf("prune: %v %v", pr, err)
+	}
+	for _, c := range pr.Copies {
+		if c.Slug == list.Copies[0].Slug && !c.Removed || c.Slug != list.Copies[0].Slug && c.KeptBecause == "" {
+			t.Errorf("prune result: %+v", c)
+		}
+	}
+	for _, p := range []string{wc, wc + ".wfstate", wc + ".wfsource"} {
+		if _, err := os.Stat(p); err == nil {
+			t.Errorf("%s survived prune", p)
+		}
+	}
+	// The next run rebuilds the copy from scratch.
+	if res := r.run("0"); res.ExitCode != 0 {
+		t.Fatalf("run after prune: %d\n%s%s", res.ExitCode, r.errs, r.out)
 	}
 }
 

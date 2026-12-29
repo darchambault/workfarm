@@ -35,9 +35,11 @@ type Record struct {
 	Cores      int
 	RAMGB      float64
 	DiskFreeGB float64
-	GPU        string // first GPU, if any
-	Queue      int    // workloads queued or running in workgate; -1 unknown
-	Jobs       int    // workfarm jobs queued or running
+	GPU        string   // first GPU, if any
+	Queue      int      // workloads queued or running in workgate; -1 unknown
+	Jobs       int      // workfarm jobs queued or running
+	Unity      []string // editor versions
+	Toolchains []string // msvc, windows-sdk
 }
 
 // Text encodes r as TXT strings.
@@ -57,7 +59,23 @@ func (r Record) Text() []string {
 		"gpu=" + gpu,
 		"queue=" + strconv.Itoa(r.Queue),
 		"jobs=" + strconv.Itoa(r.Jobs),
+		"unity=" + clip(strings.Join(r.Unity, ","), 240),
+		"tc=" + strings.Join(r.Toolchains, ","),
 	}
+}
+
+func clip(s string, n int) string {
+	if len(s) > n {
+		return s[:n]
+	}
+	return s
+}
+
+func split(v string) []string {
+	if v == "" {
+		return nil
+	}
+	return strings.Split(v, ",")
 }
 
 // Parse decodes TXT strings; unknown keys are ignored.
@@ -88,6 +106,10 @@ func Parse(text []string) Record {
 			r.Queue, _ = strconv.Atoi(v)
 		case "jobs":
 			r.Jobs, _ = strconv.Atoi(v)
+		case "unity":
+			r.Unity = split(v)
+		case "tc":
+			r.Toolchains = split(v)
 		}
 	}
 	return r

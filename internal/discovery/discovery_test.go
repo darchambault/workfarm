@@ -2,14 +2,16 @@ package discovery
 
 import (
 	"context"
+	"reflect"
 	"testing"
 	"time"
 )
 
 func TestTextRoundTrip(t *testing.T) {
 	r := Record{ID: "abc123", Version: "0.1.0", ProtoMin: 1, ProtoMax: 2, OS: "windows", Cores: 12,
-		RAMGB: 16, DiskFreeGB: 133, GPU: "NVIDIA GeForce GTX 1080", Queue: 3, Jobs: 1}
-	if got := Parse(r.Text()); got != r {
+		RAMGB: 16, DiskFreeGB: 133, GPU: "NVIDIA GeForce GTX 1080", Queue: 3, Jobs: 1,
+		Unity: []string{"6000.7.1f1", "6000.7.0f1"}, Toolchains: []string{"msvc"}}
+	if got := Parse(r.Text()); !reflect.DeepEqual(got, r) {
 		t.Errorf("round trip: %+v, want %+v", got, r)
 	}
 	if got := Parse([]string{"id=X", "future=1"}); got.ID != "x" || got.Queue != -1 {

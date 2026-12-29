@@ -61,6 +61,8 @@ On your machine (the controller):
   workfarm release keygen|build|add|list           sign releases that workers install
   workfarm update [--host <name>]                  offer releases now; show each worker's version
   workfarm rollback --to <version> [--host <name>] send a signed instruction to go back
+  workfarm prune [--host <name>] [--days <n>] [--yes]
+                                                   remove your working copies unused for 30 days
 
   <job> is a job id or its last six characters. A job outlives the
   connection: if the controller stops or the network drops, the job keeps
@@ -118,6 +120,8 @@ func run(args []string) int {
 		return cmdUpdate(rest)
 	case "rollback":
 		return cmdRollback(rest)
+	case "prune":
+		return cmdPrune(rest)
 	case "install":
 		return cmdInstall(rest)
 	case "watch":
@@ -631,7 +635,7 @@ func cmdDiscover(args []string) int {
 	}
 	hosts, _ := c.Hosts.List()
 	tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "NAME\tADDRESS\tID\tVERSION\tCORES\tRAM\tFREE DISK\tGPU\tQUEUE\tPAIRED AS")
+	fmt.Fprintln(tw, "NAME\tADDRESS\tID\tVERSION\tCORES\tRAM\tFREE DISK\tGPU\tUNITY\tQUEUE\tPAIRED AS")
 	for _, f := range found {
 		r := f.Record
 		as := "-"
@@ -648,8 +652,12 @@ func cmdDiscover(args []string) int {
 		if gpu == "" {
 			gpu = "-"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%.0f GB\t%.0f GB\t%s\t%s\t%s\n", f.Instance, f.Address(), identity.Short(r.ID),
-			r.Version, r.Cores, r.RAMGB, r.DiskFreeGB, gpu, q, as)
+		unity := strings.Join(r.Unity, ",")
+		if unity == "" {
+			unity = "-"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%.0f GB\t%.0f GB\t%s\t%s\t%s\t%s\n", f.Instance, f.Address(), identity.Short(r.ID),
+			r.Version, r.Cores, r.RAMGB, r.DiskFreeGB, gpu, unity, q, as)
 	}
 	tw.Flush()
 	return 0

@@ -153,3 +153,14 @@ func (c *Controller) Rollback(ctx context.Context, h trust.Host, signer release.
 	}
 	return wfpb.NewUpdateClient(conn.cc).Rollback(ctx, &wfpb.RollbackRequest{Instruction: doc, Signature: sig})
 }
+
+// Prune lists the working copies of this controller on h unused for days
+// (0: the worker's default), or, with remove set, removes those.
+func (c *Controller) Prune(ctx context.Context, h trust.Host, days int, remove []string) (*wfpb.PruneResponse, error) {
+	conn, err := c.Connect(ctx, h)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	return wfpb.NewWorkerClient(conn.cc).Prune(ctx, &wfpb.PruneRequest{UnusedDays: int32(days), Remove: remove})
+}

@@ -11,6 +11,7 @@ import (
 
 	"github.com/darchambault/workfarm/internal/discovery"
 	"github.com/darchambault/workfarm/internal/sysinfo"
+	"github.com/darchambault/workfarm/internal/tooling"
 	"github.com/darchambault/workfarm/internal/version"
 	"github.com/darchambault/workfarm/internal/wfpb"
 )
@@ -111,6 +112,11 @@ func (d *Daemon) machineStatus() *wfpb.WorkerStatus {
 		BusyPercent: int32(in.BusyPct), RamTotalMb: in.RAMTotalMB, RamFreeMb: in.RAMFreeMB,
 		DiskFreeMb: in.DiskFreeMB, Gpus: in.GPUs,
 	}
+	tl := tooling.Detect()
+	for _, u := range tl.Unity {
+		st.Unity = append(st.Unity, &wfpb.UnityEditor{Version: u.Version, Modules: u.Modules})
+	}
+	st.UnityLicensed, st.Toolchains = tl.UnityLicensed, tl.Toolchains
 	ids := map[string]bool{}
 	d.mu.Lock()
 	for id := range d.running {
@@ -199,6 +205,7 @@ func (d *Daemon) record() discovery.Record {
 		RAMGB:      float64(st.RamTotalMb) / 1024,
 		DiskFreeGB: float64(st.DiskFreeMb) / 1024,
 		GPU:        gpu, Queue: q, Jobs: int(st.JobsRunning + st.JobsQueued),
+		Unity: tooling.UnityVersions(st), Toolchains: st.Toolchains,
 	}
 }
 

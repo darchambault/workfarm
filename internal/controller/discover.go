@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/darchambault/workfarm/internal/discovery"
 	"github.com/darchambault/workfarm/internal/project"
+	"github.com/darchambault/workfarm/internal/tooling"
 	"github.com/darchambault/workfarm/internal/trust"
 	"github.com/darchambault/workfarm/internal/wfpb"
 )
@@ -69,6 +72,12 @@ func (c *Controller) Choose(ctx context.Context, root string, entry project.Allo
 	if len(hosts) == 0 {
 		return trust.Host{}, nil, errors.New("no worker is paired yet: run `workfarm pair`")
 	}
+	entry, err = entry.ResolveUnity(func(rel string) ([]byte, error) {
+		return os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
+	})
+	if err != nil {
+		return trust.Host{}, nil, err
+	}
 	cands := make([]Candidate, len(hosts))
 	done := make(chan struct{}, len(hosts))
 	for i, h := range hosts {
@@ -91,7 +100,7 @@ func (c *Controller) Choose(ctx context.Context, root string, entry project.Allo
 				return
 			}
 			cand.Status = st
-			cand.Lacks = entry.Missing(project.Machine{RAMTotalMB: st.RamTotalMb, GPUs: len(st.Gpus)})
+			cand.Lacks = entry.Missing(tooling.MachineOf(st))
 			for _, q := range st.Queues {
 				cand.Queue = max(cand.Queue, int(q.Running+q.Waiting))
 			}

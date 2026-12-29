@@ -34,7 +34,7 @@ import (
 	"github.com/darchambault/workfarm/internal/project"
 	"github.com/darchambault/workfarm/internal/release"
 	"github.com/darchambault/workfarm/internal/store"
-	"github.com/darchambault/workfarm/internal/sysinfo"
+	"github.com/darchambault/workfarm/internal/tooling"
 	"github.com/darchambault/workfarm/internal/transport"
 	"github.com/darchambault/workfarm/internal/trust"
 	"github.com/darchambault/workfarm/internal/version"
@@ -75,13 +75,19 @@ type Daemon struct {
 
 	mu      sync.Mutex
 	running map[string]*proc // job id -> its live workgate process
+	// submitMu is held for reading from a Submit's checks until its job is
+	// in running, and for writing while Prune decides what to remove, so a
+	// working copy is never removed under a job about to start.
+	submitMu sync.RWMutex
+	pruning  map[string]bool // working copy folders being removed
 }
 
 // proc is a job's live workgate process.
 type proc struct {
-	cmd   *exec.Cmd
-	guard *childGuard // nil if the Job Object could not be set up
-	ended chan struct{}
+	cmd     *exec.Cmd
+	guard   *childGuard // nil if the Job Object could not be set up
+	ended   chan struct{}
+	workDir string
 }
 
 // kill ends workgate and, through the guard, everything under it.
@@ -111,6 +117,7 @@ func New(cfg Config) (*Daemon, error) {
 		blobs:    store.Store{Dir: filepath.Join(cfg.Home, "store")},
 		hostName: host,
 		running:  map[string]*proc{},
+		pruning:  map[string]bool{},
 	}
 	d.upd.quit = make(chan struct{})
 	if d.releaseKey, err = release.LoadPublic(d.releaseKeyFile()); err != nil {
@@ -511,8 +518,18 @@ func (j *jobsSvc) Submit(ctx context.Context, req *wfpb.SubmitRequest) (*wfpb.Su
 		d.cfg.Log.Printf("refused command from %s: not allowlisted: %q", identity.Short(cid), req.Command)
 		return nil, status.Errorf(codes.PermissionDenied, "command is not allowlisted in %s: add an [[allow]] entry", project.FileName)
 	}
-	in := sysinfo.Read(d.cfg.Home)
-	if lacks := entry.Missing(project.Machine{RAMTotalMB: in.RAMTotalMB, GPUs: len(in.GPUs)}); len(lacks) > 0 {
+	resolved, err := entry.ResolveUnity(func(rel string) ([]byte, error) {
+		for _, f := range req.Snapshot.Files {
+			if f.Path == rel {
+				return os.ReadFile(d.blobs.Path(f.Hash))
+			}
+		}
+		return nil, fmt.Errorf("the snapshot has no %s", rel)
+	})
+	if err != nil {
+		return nil, status.Errorf(codes.FailedPrecondition, "%v", err)
+	}
+	if lacks := resolved.Missing(tooling.MachineOf(d.machineStatus())); len(lacks) > 0 {
 		return nil, status.Errorf(codes.FailedPrecondition, "[[allow]] %q needs what this worker lacks: %s", entry.Name, strings.Join(lacks, "; "))
 	}
 	pulls := append([]string{}, entry.Pull...)
@@ -529,6 +546,11 @@ func (j *jobsSvc) Submit(ctx context.Context, req *wfpb.SubmitRequest) (*wfpb.Su
 	}
 
 	slug := WorkSlug(cid, req.Source.Path)
+	d.submitMu.RLock()
+	defer d.submitMu.RUnlock()
+	if d.isPruning(filepath.Join(d.cfg.Home, "work", identity.Short(cid), slug)) {
+		return nil, status.Errorf(codes.Unavailable, "the working copy %s is being removed by workfarm prune; run again in a moment", slug)
+	}
 	resources := append([]string{slug}, entry.Resources...)
 	if len(resources) > 4 {
 		return nil, status.Errorf(codes.InvalidArgument, "[[allow]] %q names too many resources (workgate takes up to 4 with the working copy)", entry.Name)
@@ -550,6 +572,9 @@ func (j *jobsSvc) Submit(ctx context.Context, req *wfpb.SubmitRequest) (*wfpb.Su
 		Pulls:          pulls,
 		Created:        time.Now().UTC(),
 	}
+	// Beside the working copy: what prune shows, and when it was last used.
+	os.MkdirAll(filepath.Dir(job.WorkDir), 0o755)
+	fsutil.WriteAtomic(job.WorkDir+sourceSuffix, []byte(job.SourcePath), 0o644)
 	dir := d.jobDir(job.ID)
 	if err := os.MkdirAll(string(dir), 0o755); err != nil {
 		return nil, status.Errorf(codes.Internal, "%v", err)
@@ -608,7 +633,7 @@ func (d *Daemon) start(job *jobs.Job, dir jobs.Dir, workgate string) error {
 	if gerr != nil {
 		d.cfg.Log.Printf("job %s: could not tie workgate to the daemon's lifetime: %v", job.ID, gerr)
 	}
-	p := &proc{cmd: cmd, guard: guard, ended: make(chan struct{})}
+	p := &proc{cmd: cmd, guard: guard, ended: make(chan struct{}), workDir: job.WorkDir}
 	d.mu.Lock()
 	d.running[job.ID] = p
 	d.mu.Unlock()

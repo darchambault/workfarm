@@ -982,6 +982,7 @@ var Jobs_ServiceDesc = grpc.ServiceDesc{
 
 const (
 	Worker_Status_FullMethodName = "/workfarm.v1.Worker/Status"
+	Worker_Prune_FullMethodName  = "/workfarm.v1.Worker/Prune"
 )
 
 // WorkerClient is the client API for Worker service.
@@ -991,6 +992,8 @@ const (
 // Worker reports what the worker has and how busy it is.
 type WorkerClient interface {
 	Status(ctx context.Context, in *WorkerStatusRequest, opts ...grpc.CallOption) (*WorkerStatus, error)
+	// Lists, or removes, the caller's working copies unused for a while.
+	Prune(ctx context.Context, in *PruneRequest, opts ...grpc.CallOption) (*PruneResponse, error)
 }
 
 type workerClient struct {
@@ -1011,6 +1014,16 @@ func (c *workerClient) Status(ctx context.Context, in *WorkerStatusRequest, opts
 	return out, nil
 }
 
+func (c *workerClient) Prune(ctx context.Context, in *PruneRequest, opts ...grpc.CallOption) (*PruneResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PruneResponse)
+	err := c.cc.Invoke(ctx, Worker_Prune_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // WorkerServer is the server API for Worker service.
 // All implementations must embed UnimplementedWorkerServer
 // for forward compatibility.
@@ -1018,6 +1031,8 @@ func (c *workerClient) Status(ctx context.Context, in *WorkerStatusRequest, opts
 // Worker reports what the worker has and how busy it is.
 type WorkerServer interface {
 	Status(context.Context, *WorkerStatusRequest) (*WorkerStatus, error)
+	// Lists, or removes, the caller's working copies unused for a while.
+	Prune(context.Context, *PruneRequest) (*PruneResponse, error)
 	mustEmbedUnimplementedWorkerServer()
 }
 
@@ -1030,6 +1045,9 @@ type UnimplementedWorkerServer struct{}
 
 func (UnimplementedWorkerServer) Status(context.Context, *WorkerStatusRequest) (*WorkerStatus, error) {
 	return nil, status.Error(codes.Unimplemented, "method Status not implemented")
+}
+func (UnimplementedWorkerServer) Prune(context.Context, *PruneRequest) (*PruneResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method Prune not implemented")
 }
 func (UnimplementedWorkerServer) mustEmbedUnimplementedWorkerServer() {}
 func (UnimplementedWorkerServer) testEmbeddedByValue()                {}
@@ -1070,6 +1088,24 @@ func _Worker_Status_Handler(srv interface{}, ctx context.Context, dec func(inter
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Worker_Prune_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PruneRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(WorkerServer).Prune(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Worker_Prune_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(WorkerServer).Prune(ctx, req.(*PruneRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // Worker_ServiceDesc is the grpc.ServiceDesc for Worker service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -1080,6 +1116,10 @@ var Worker_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Status",
 			Handler:    _Worker_Status_Handler,
+		},
+		{
+			MethodName: "Prune",
+			Handler:    _Worker_Prune_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

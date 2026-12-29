@@ -13,8 +13,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
+	"github.com/darchambault/workfarm/internal/fsutil"
 	"github.com/darchambault/workfarm/internal/jobs"
 	"github.com/darchambault/workfarm/internal/project"
 	"github.com/darchambault/workfarm/internal/store"
@@ -64,7 +66,7 @@ func Run(dir jobs.Dir, blobs store.Store, log io.Writer) int {
 	}
 	say("working copy %s: %s in %s", job.WorkSlug, stats, time.Since(start).Round(time.Millisecond))
 
-	env := append(os.Environ(), "WORKFARM=1", "WORKFARM_JOB="+job.ID)
+	env := append(os.Environ(), "WORKFARM=1", "WORKFARM_JOB="+job.ID, "WORKFARM_ALLOW="+job.AllowName)
 	if len(cfg.Prepare.Command) > 0 {
 		say("prepare: %s", quote(cfg.Prepare.Command))
 		if code, err := runCmd(cfg.Prepare.Command, job.WorkDir, env, log); err != nil || code != 0 {
@@ -82,6 +84,23 @@ func Run(dir jobs.Dir, blobs store.Store, log io.Writer) int {
 	code, err := runCmd(job.Command, job.WorkDir, env, log)
 	if err != nil {
 		return fail("command", ExitNotFound, err)
+	}
+
+	// Files the job changed in the snapshot (a player build rewrites
+	// ProjectSettings, Unity reimports) must not leak into the next run.
+	if drifted, err := wc.CheckDrift(snap); err != nil {
+		say("checking for files the job changed failed: %v", err)
+	} else if len(drifted) > 0 {
+		shown := drifted
+		if len(shown) > 10 {
+			shown = shown[:10]
+		}
+		more := ""
+		if len(drifted) > len(shown) {
+			more = fmt.Sprintf(" and %d more", len(drifted)-len(shown))
+		}
+		say("the job changed %d files of the snapshot; the next run restores them: %s%s", len(drifted), strings.Join(shown, ", "), more)
+		fsutil.WriteJSON(filepath.Join(string(dir), "drifted.json"), drifted)
 	}
 
 	if len(job.Pulls) > 0 {

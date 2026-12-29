@@ -49,8 +49,10 @@ type Outputs struct {
 	Keep int `toml:"keep"`
 }
 
-// Requires lists what a worker must have. Only checked from the Unity jobs
-// milestone; parsed now so files written for later milestones load.
+// Requires lists what a worker must have. unity is an editor version, a
+// version prefix ("6000.7"), or "project" for the one the project's
+// ProjectVersion.txt names; unity_modules are build targets (windows-mono,
+// windows-il2cpp, linux-mono, ...); toolchains are msvc and windows-sdk.
 type Requires struct {
 	Unity        string   `toml:"unity"`
 	UnityModules []string `toml:"unity_modules"`
@@ -128,6 +130,16 @@ func (c *Config) validate() error {
 		for _, r := range a.Resources {
 			if !resourceName.MatchString(r) {
 				return fmt.Errorf("[[allow]] %q: invalid resource name %q", a.Name, r)
+			}
+		}
+		for _, mod := range a.Requires.UnityModules {
+			if !slices.Contains(UnityModules, mod) {
+				return fmt.Errorf("[[allow]] %q: unknown Unity module %q (known: %s)", a.Name, mod, strings.Join(UnityModules, ", "))
+			}
+		}
+		for _, tc := range a.Requires.Toolchains {
+			if !slices.Contains(Toolchains, tc) {
+				return fmt.Errorf("[[allow]] %q: unknown toolchain %q (known: %s)", a.Name, tc, strings.Join(Toolchains, ", "))
 			}
 		}
 		for _, p := range a.Pull {
@@ -219,13 +231,65 @@ func CleanRel(p string) (string, error) {
 
 // Machine is what a worker has, as far as requirements go.
 type Machine struct {
-	RAMTotalMB uint64
-	GPUs       int
+	RAMTotalMB    uint64
+	GPUs          int
+	Unity         map[string][]string // editor version -> its modules
+	UnityLicensed bool
+	Toolchains    []string
+}
+
+// UnityModules are the build targets requires.unity_modules can name.
+var UnityModules = []string{"windows-mono", "windows-il2cpp", "linux-mono", "linux-il2cpp", "mac-mono", "mac-il2cpp", "android", "ios", "webgl"}
+
+// Toolchains are what requires.toolchains can name.
+var Toolchains = []string{"msvc", "windows-sdk"}
+
+// UnityFromProject is the requires.unity value that means "the editor
+// version in ProjectSettings/ProjectVersion.txt".
+const UnityFromProject = "project"
+
+// ProjectVersionFile is where a Unity project names its editor.
+const ProjectVersionFile = "ProjectSettings/ProjectVersion.txt"
+
+// ParseProjectVersion reads the editor version from ProjectVersion.txt.
+func ParseProjectVersion(data []byte) (string, error) {
+	for _, line := range strings.Split(string(data), "\n") {
+		if v, ok := strings.CutPrefix(strings.TrimSpace(line), "m_EditorVersion:"); ok {
+			if v = strings.TrimSpace(v); v != "" {
+				return v, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("%s names no m_EditorVersion", ProjectVersionFile)
+}
+
+// ResolveUnity turns requires.unity = "project" into the project's editor
+// version, reading ProjectVersion.txt with read. Other values are kept.
+func (a Allow) ResolveUnity(read func(rel string) ([]byte, error)) (Allow, error) {
+	if a.Requires.Unity != UnityFromProject {
+		return a, nil
+	}
+	data, err := read(ProjectVersionFile)
+	if err != nil {
+		return a, fmt.Errorf("[[allow]] %q needs the project's Unity version: %w", a.Name, err)
+	}
+	v, err := ParseProjectVersion(data)
+	if err != nil {
+		return a, err
+	}
+	a.Requires.Unity = v
+	return a, nil
+}
+
+// unityMatches reports whether an installed editor satisfies a requested
+// version: the exact version, or every version under a prefix ("6000.7"
+// takes any 6000.7.x).
+func unityMatches(want, have string) bool {
+	return have == want || strings.HasPrefix(have, want+".")
 }
 
 // Missing lists what the machine lacks to run this entry; empty means it
-// fits. Unity, its modules and toolchains are matched in a later milestone
-// and refused for now when named.
+// fits. Resolve requires.unity = "project" first (ResolveUnity).
 func (a Allow) Missing(m Machine) []string {
 	var out []string
 	ram := a.MinRAMGB
@@ -240,14 +304,50 @@ func (a Allow) Missing(m Machine) []string {
 	if (a.Requires.GPU || slices.Contains(a.Resources, "gpu")) && m.GPUs == 0 {
 		out = append(out, "a GPU")
 	}
-	if a.Requires.Unity != "" {
-		out = append(out, "Unity "+a.Requires.Unity+" (Unity workers are not supported yet)")
-	}
-	for _, mod := range a.Requires.UnityModules {
-		out = append(out, "the Unity "+mod+" module (not detected yet)")
+	if want := a.Requires.Unity; want != "" || len(a.Requires.UnityModules) > 0 {
+		var have []string
+		for v := range m.Unity {
+			have = append(have, v)
+		}
+		slices.Sort(have)
+		// The matching editor with the fewest missing modules decides.
+		best, bestMissing := "", []string(nil)
+		for _, v := range have {
+			if want != "" && !unityMatches(want, v) {
+				continue
+			}
+			var lack []string
+			for _, mod := range a.Requires.UnityModules {
+				if !slices.Contains(m.Unity[v], mod) {
+					lack = append(lack, mod)
+				}
+			}
+			if best == "" || len(lack) < len(bestMissing) {
+				best, bestMissing = v, lack
+			}
+		}
+		switch {
+		case best == "" && want != "":
+			found := "none"
+			if len(have) > 0 {
+				found = strings.Join(have, ", ")
+			}
+			out = append(out, fmt.Sprintf("Unity %s (it has: %s)", want, found))
+		case best == "":
+			out = append(out, "a Unity editor")
+		default:
+			for _, mod := range bestMissing {
+				out = append(out, fmt.Sprintf("the %s module for Unity %s", mod, best))
+			}
+		}
+		if best != "" && !m.UnityLicensed {
+			out = append(out, "a Unity licence for the user the daemon runs as")
+		}
 	}
 	for _, t := range a.Requires.Toolchains {
-		out = append(out, "the "+t+" toolchain (not detected yet)")
+		if !slices.Contains(m.Toolchains, t) {
+			out = append(out, "the "+t+" toolchain")
+		}
 	}
 	return out
 }

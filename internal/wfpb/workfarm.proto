@@ -284,6 +284,28 @@ message ListJobsResponse {
 // Worker reports what the worker has and how busy it is.
 service Worker {
   rpc Status(WorkerStatusRequest) returns (WorkerStatus);
+  // Lists, or removes, the caller's working copies unused for a while.
+  rpc Prune(PruneRequest) returns (PruneResponse);
+}
+
+message PruneRequest {
+  int32 unused_days = 1;             // 0: 30
+  // Empty: only list the copies unused that long. Otherwise remove these,
+  // each only if it is still unused that long and no job holds it.
+  repeated string remove = 2;
+}
+
+message WorkCopyInfo {
+  string slug = 1;
+  string source_path = 2;            // as the last job named it; may be empty
+  int64 last_used_unix = 3;
+  uint64 size_bytes = 4;
+  bool removed = 5;
+  string kept_because = 6;           // set when asked to remove and it was kept
+}
+
+message PruneResponse {
+  repeated WorkCopyInfo copies = 1;
 }
 
 message WorkerStatusRequest {
@@ -315,4 +337,12 @@ message WorkerStatus {
   string work_slug = 12;
   int32 jobs_running = 13;           // workfarm jobs holding their resources
   int32 jobs_queued = 14;            // workfarm jobs waiting in workgate
+  repeated UnityEditor unity = 15;
+  bool unity_licensed = 16;          // a Unity licence for the daemon's user
+  repeated string toolchains = 17;   // msvc, windows-sdk
+}
+
+message UnityEditor {
+  string version = 1;
+  repeated string modules = 2;       // windows-mono, windows-il2cpp, ...
 }

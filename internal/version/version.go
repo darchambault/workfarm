@@ -8,7 +8,7 @@ import (
 
 // Version is the release version, set at build time with
 // -ldflags "-X github.com/darchambault/workfarm/internal/version.Version=...".
-var Version = "0.4.0-dev"
+var Version = "0.5.0-dev"
 
 // The protocol versions this build speaks. A daemon keeps at least the two
 // previous versions so a controller one release behind keeps working.

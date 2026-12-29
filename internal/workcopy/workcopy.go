@@ -282,3 +282,47 @@ func (c Copy) removeEmptyParents(rel string, cfg *project.Config) {
 		}
 	}
 }
+
+// CheckDrift finds the files of snapshot m that a job changed or deleted:
+// size or mtime differ from what materializing wrote, and so does the
+// content. A file rewritten with identical content is adopted with its new
+// time, so it is not rewritten for nothing. The next Materialize restores
+// every drifted file.
+func (c Copy) CheckDrift(m *wfpb.Manifest) ([]string, error) {
+	st, err := c.load()
+	if err != nil {
+		return nil, err
+	}
+	var drifted []string
+	changed := false
+	for _, f := range m.Files {
+		w, ok := st.Files[f.Path]
+		if !ok {
+			continue
+		}
+		fi, err := os.Lstat(c.full(f.Path))
+		if err != nil || !fi.Mode().IsRegular() {
+			drifted = append(drifted, f.Path)
+			continue
+		}
+		if fi.Size() == w.Size && fi.ModTime().UnixNano() == w.MTime {
+			continue
+		}
+		if fi.Size() == w.Size {
+			if h, _, err := store.HashFile(c.full(f.Path)); err == nil && h == w.Hash {
+				w.MTime = fi.ModTime().UnixNano()
+				st.Files[f.Path] = w
+				changed = true
+				continue
+			}
+		}
+		drifted = append(drifted, f.Path)
+	}
+	if changed {
+		if err := c.save(st); err != nil {
+			return drifted, err
+		}
+	}
+	sort.Strings(drifted)
+	return drifted, nil
+}

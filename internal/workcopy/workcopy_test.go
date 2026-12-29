@@ -84,8 +84,12 @@ func TestMaterialize(t *testing.T) {
 		t.Error("unchanged file was rewritten")
 	}
 
-	// A job edits a tracked file: the next materialize restores it.
+	// A job edits a tracked file: it is reported as drifted, and the next
+	// materialize restores it. Rewriting identical content is not drift.
 	os.WriteFile(filepath.Join(dir, "d", "b.txt"), []byte("job wrote this"), 0o644)
+	if d, err := wc.CheckDrift(m2); err != nil || len(d) != 1 || d[0] != "d/b.txt" {
+		t.Fatalf("drift = %v, %v", d, err)
+	}
 	st, err = wc.Materialize(m2, f.blobs, cfg)
 	if err != nil {
 		t.Fatal(err)
