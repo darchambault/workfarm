@@ -145,7 +145,9 @@ The launcher holds the machine awake (no idle sleep) from the moment it stops a 
 
 The Handshake and Update calls are frozen: future daemons keep accepting them unchanged, so an old daemon can always be brought to the newest release, even when it shares no other protocol version with the controller.
 
-The release key decides who can publish. Whoever holds it can run code on every worker that trusts it, so keep it off workers and out of repositories. `release keygen` makes a key file, suited to tests and unattended setups.
+The release key decides who can publish: whoever can sign with it can run code on every worker that trusts it. `workfarm release keygen --store` creates it in the Windows key store (CNG), where it cannot be exported and Windows asks for confirmation in a dialog every time it signs. An agent session can build a release; only a person at the controller publishes one. Its public half goes to `%LOCALAPPDATA%\workfarm\controller\release.pub`, for `workfarm install --release-key` or `workfarm release trust` on each worker. `release build`, `add` and `rollback` use that key unless `--key` (or `WORKFARM_RELEASE_KEY`) names another: `store:<name>`, or a key file from `release keygen <file>`, which suits tests and unattended setups and must stay off workers and out of repositories.
+
+Signatures are plain ECDSA P-256 whichever way the key is kept, so workers on any system verify them alike. Only the signing side depends on the key store, behind one small interface; the macOS Keychain or a Linux TPM could be added there later.
 
 ## Security
 

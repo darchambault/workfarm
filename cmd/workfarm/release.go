@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -19,14 +18,18 @@ import (
 )
 
 const releaseUsage = `usage:
-  workfarm release keygen <key file>        create a release key (and <key file>.pub)
+  workfarm release keygen --store [--name <name>] [--pub <file>]
+                                            create the release key in the Windows key store:
+                                            non-exportable, Windows confirms every signature
+  workfarm release keygen <key file>        create a release key file (and <key file>.pub)
   workfarm release build --version <x.y.z> [--launcher] [--os <os>] [--arch <arch>] [--source <dir>]
                                             build from source and sign
   workfarm release add [--kind daemon|launcher] [--version <x.y.z>] [--os <os>] [--arch <arch>] <binary>
                                             sign a binary built elsewhere
   workfarm release list
   workfarm release trust <key file>.pub     (on a worker) accept releases signed by this key
-build and add take --key <file>, default $WORKFARM_RELEASE_KEY.`
+build, add and rollback take --key <file> or --key store:<name>, default
+$WORKFARM_RELEASE_KEY, else the key store's workfarm-release key.`
 
 func cmdRelease(args []string) int {
 	if len(args) == 0 {
@@ -50,9 +53,27 @@ func cmdRelease(args []string) int {
 }
 
 func releaseKeygen(args []string) int {
-	if len(args) != 1 {
-		return fail(exitUsage, "release keygen <key file>")
+	fs := newFlags("release keygen")
+	store := fs.Bool("store", false, "create the key in the Windows key store")
+	name := fs.String("name", release.DefaultStoreKey, "the key's name in the store")
+	pubFile := fs.String("pub", filepath.Join(home.Controller(root()), "release.pub"), "where to write the public key (for `workfarm install --release-key`)")
+	pos, err := parseInterleaved(fs, args)
+	if err != nil || (*store && len(pos) != 0) || (!*store && len(pos) != 1) {
+		return fail(exitUsage, "release keygen --store [--name <name>] [--pub <file>] | release keygen <key file>")
 	}
+	if *store {
+		k, err := release.CreateStoreKey(*name, true)
+		if err != nil {
+			return fail(exitInternal, "%v", err)
+		}
+		if err := release.WritePublic(*pubFile, k.Public()); err != nil {
+			return fail(exitInternal, "%v", err)
+		}
+		fmt.Printf("Release key %s created in the Windows key store as %q; it cannot be exported.\n", release.KeyID(k.Public()), *name)
+		fmt.Printf("Windows asks you to confirm each signature. Its public half is in %s: give it to `workfarm install --release-key` or `workfarm release trust` on each worker.\n", *pubFile)
+		return 0
+	}
+	args = pos
 	k, err := release.NewFileKey(args[0])
 	if err != nil {
 		return fail(exitInternal, "%v", err)
@@ -62,19 +83,22 @@ func releaseKeygen(args []string) int {
 	return 0
 }
 
-func loadSigner(path string) (release.Signer, error) {
-	if path == "" {
-		path = os.Getenv("WORKFARM_RELEASE_KEY")
+func loadSigner(spec string) (release.Signer, error) {
+	if spec == "" {
+		spec = os.Getenv("WORKFARM_RELEASE_KEY")
 	}
-	if path == "" {
-		return nil, errors.New("give the release key with --key or WORKFARM_RELEASE_KEY")
+	s, err := release.OpenSigner(spec)
+	if err == nil {
+		if _, isStore := s.(*release.StoreKey); isStore {
+			fmt.Fprintln(os.Stderr, "Signing with the key store's release key: confirm in the Windows dialog.")
+		}
 	}
-	return release.LoadFileKey(path)
+	return s, err
 }
 
 func releaseBuild(args []string) int {
 	fs := newFlags("release build")
-	key := fs.String("key", "", "release key file")
+	key := fs.String("key", "", "release key: a file, or store:<name>")
 	ver := fs.String("version", "", "release version, MAJOR.MINOR.PATCH")
 	withLauncher := fs.Bool("launcher", false, "also release workfarm-launcher (it rarely needs to change)")
 	goos := fs.String("os", runtime.GOOS, "target OS")
@@ -154,7 +178,7 @@ func protocolOf(binary, goos string) (uint32, uint32) {
 
 func releaseAdd(args []string) int {
 	fs := newFlags("release add")
-	key := fs.String("key", "", "release key file")
+	key := fs.String("key", "", "release key: a file, or store:<name>")
 	kind := fs.String("kind", release.KindDaemon, "daemon or launcher")
 	ver := fs.String("version", "", "release version (default: ask the binary)")
 	goos := fs.String("os", runtime.GOOS, "target OS")
@@ -311,7 +335,7 @@ func cmdRollback(args []string) int {
 	fs := newFlags("rollback")
 	host := fs.String("host", "", "the worker")
 	to := fs.String("to", "", "the version to go back to (one kept on the worker)")
-	key := fs.String("key", "", "release key file")
+	key := fs.String("key", "", "release key: a file, or store:<name>")
 	reason := fs.String("reason", "", "why, recorded on the worker")
 	if pos, err := parseInterleaved(fs, args); err != nil || len(pos) != 0 || *to == "" {
 		return fail(exitUsage, "rollback --to <x.y.z> [--host <name>] [--key <file>] [--reason <text>]")
