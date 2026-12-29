@@ -245,3 +245,9 @@ func TestResolveJob(t *testing.T) {
 		t.Error("an unknown host resolved")
 	}
 }
+
+func (s *syncBuffer) Reset() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.b.Reset()
+}

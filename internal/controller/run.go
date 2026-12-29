@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	"github.com/darchambault/workfarm/internal/execjob"
@@ -104,37 +105,64 @@ func (c *Controller) Run(ctx context.Context, o RunOptions) (*RunResult, error) 
 		return nil, err
 	}
 
-	conn, err := c.Connect(ctx, host)
-	if err != nil {
-		return nil, err
-	}
-	defer conn.Close()
-
-	if err := c.sendSnapshot(ctx, conn, root, snap); err != nil {
-		return nil, err
-	}
-	if o.AfterSend != nil {
-		o.AfterSend(root)
-	}
-
 	pulls := make([]string, len(o.Pulls))
 	for i, p := range o.Pulls {
 		pulls[i] = strings.TrimSuffix(filepath.ToSlash(p), "/")
 	}
-	sub, err := conn.Jobs.Submit(ctx, &wfpb.SubmitRequest{
+	req := &wfpb.SubmitRequest{
 		Snapshot: snap,
 		Command:  o.Command,
 		Source: &wfpb.SourceIdentity{
 			HostId: c.HostName, Path: root, Branch: src.Branch, Commit: src.Commit, Dirty: src.Dirty,
 		},
 		Pulls: pulls,
-	})
-	if err != nil {
-		if isTransport(err) {
-			return nil, &TransportError{fmt.Errorf("submit: %w", err)}
-		}
-		return nil, fmt.Errorf("%s refused the job: %s", host.Name, statusMessage(err))
 	}
+	// A worker installing an update refuses jobs for a moment, and its
+	// daemon restarts: wait, connect again and resubmit.
+	var conn *Conn
+	var sub *wfpb.SubmitResponse
+	waitUntil := time.Now().Add(UpdateWait)
+	waiting := false
+	for {
+		if conn, err = c.Connect(ctx, host); err != nil {
+			var te *TransportError
+			if !waiting || !errors.As(err, &te) || time.Now().After(waitUntil) {
+				return nil, err
+			}
+		} else if err = c.sendSnapshot(ctx, conn, root, snap); err != nil {
+			conn.Close()
+			if !waiting || !isTransport(err) || time.Now().After(waitUntil) {
+				return nil, err
+			}
+		} else {
+			if o.AfterSend != nil {
+				o.AfterSend(root)
+				o.AfterSend = nil
+			}
+			if sub, err = conn.Jobs.Submit(ctx, req); err == nil {
+				break
+			}
+			conn.Close()
+			updating := status.Code(err) == codes.Unavailable && strings.HasPrefix(status.Convert(err).Message(), "updating")
+			switch {
+			case (updating || waiting && isTransport(err)) && time.Now().Before(waitUntil):
+				if !waiting {
+					c.say("%s: %s; waiting up to %s", host.Name, statusMessage(err), UpdateWait)
+				}
+			case isTransport(err):
+				return nil, &TransportError{fmt.Errorf("submit: %w", err)}
+			default:
+				return nil, fmt.Errorf("%s refused the job: %s", host.Name, statusMessage(err))
+			}
+		}
+		waiting = true
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(2 * time.Second):
+		}
+	}
+	defer conn.Close()
 	res := &RunResult{JobID: sub.JobId, Host: host.Name}
 	c.saveJob(JobRecord{ID: sub.JobId, Host: host.Name, Root: root, Allow: sub.AllowName,
 		Command: o.Command, Created: time.Now().UTC()})
@@ -151,6 +179,10 @@ func (c *Controller) Run(ctx context.Context, o RunOptions) (*RunResult, error) 
 	}
 	return c.finish(ctx, conn, res, end, root, nil), nil
 }
+
+// UpdateWait is how long run waits for a worker that is installing an
+// update.
+const UpdateWait = 3 * time.Minute
 
 // snapshot hashes the project's file set, through the hash cache.
 func (c *Controller) snapshot(root string, cfg *project.Config, report bool) (*wfpb.Manifest, manifest.Source, error) {

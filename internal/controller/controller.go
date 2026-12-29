@@ -38,6 +38,8 @@ type Controller struct {
 	// NoDiscovery keeps the controller off mDNS: no browsing for moved
 	// hosts or unpaired workers.
 	NoDiscovery bool
+	// NoUpdates keeps the controller from offering its releases to workers.
+	NoUpdates bool
 }
 
 // New loads (or creates) the controller identity under dir.
@@ -129,6 +131,7 @@ func (c *Controller) connect(ctx context.Context, h trust.Host) (*Conn, error) {
 		}
 		return nil, &TransportError{fmt.Errorf("connect to %s (%s): %w", h.Name, h.Address, err)}
 	}
+	c.offerUpdates(ctx, cc, h, hello)
 	if hello.Protocol == 0 {
 		cc.Close()
 		return nil, fmt.Errorf("%s runs workfarm %s (protocol %d-%d), which shares no protocol version with this controller (%d-%d)",

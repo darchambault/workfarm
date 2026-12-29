@@ -36,6 +36,69 @@ message HelloResponse {
   string host_name = 6;
   string os = 7;            // GOOS
   string arch = 8;          // GOARCH
+  // Empty when the daemon was not started by workfarm-launcher, which is
+  // what installs updates.
+  string launcher_version = 9;
+  string release_key = 10;  // release.KeyID of the key it trusts; empty: none
+  // A failed update this controller has not been told about yet.
+  string update_failure = 11;
+}
+
+// ---- Update (frozen) -------------------------------------------------------
+//
+// Brings a daemon to a newer signed release. Like Handshake, it works even
+// when the two share no protocol version, so any old daemon can always be
+// brought forward.
+
+service Update {
+  // Offer a release; the daemon says whether it wants the binary.
+  rpc Offer(UpdateOffer) returns (OfferReply);
+  // Send the binary of a release the daemon wants. The first chunk carries
+  // the signed manifest; the daemon checks it, the hash and the size, and
+  // installs the release once it is idle.
+  rpc Upload(stream UpdateChunk) returns (UpdateStatus);
+  rpc Status(UpdateStatusRequest) returns (UpdateStatus);
+  // A signed instruction to go back to an earlier version on disk.
+  rpc Rollback(RollbackRequest) returns (UpdateStatus);
+}
+
+message UpdateOffer {
+  bytes manifest = 1;       // the signed bytes (release.Manifest as JSON)
+  bytes signature = 2;
+}
+
+message OfferReply {
+  bool want = 1;
+  string reason = 2;        // why not, or what happens next
+}
+
+message UpdateChunk {
+  bytes manifest = 1;       // first chunk only
+  bytes signature = 2;      // first chunk only
+  bytes data = 3;
+}
+
+message UpdateStatusRequest {}
+
+message BadVersion {
+  string version = 1;
+  string reason = 2;
+}
+
+message UpdateStatus {
+  string version = 1;           // running daemon
+  string launcher_version = 2;
+  string staged = 3;            // waiting to be installed, e.g. "daemon 0.4.0"
+  string state = 4;             // idle, waiting for jobs to end, draining, installing
+  repeated BadVersion bad = 5;  // never retried
+  string last_failure = 6;
+  repeated string on_disk = 7;  // versions kept for rollback
+  string release_key = 8;
+}
+
+message RollbackRequest {
+  bytes instruction = 1;    // release.Rollback as JSON
+  bytes signature = 2;
 }
 
 // ---- Pairing (frozen) ------------------------------------------------------

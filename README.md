@@ -4,17 +4,19 @@ Run heavy jobs (Unity test suites and Unity player builds) on another computer o
 
 You run `workfarm` on your own machine (the controller). It ships the project's files to a daemon on the worker and runs the job there under the worker's own [workgate](https://github.com/darchambault/workgate) queue. Live output and the exit code come back as if the job ran locally.
 
-The daemon announces itself on the network, pairs once with mutual TLS, and keeps a warm working copy per source folder. The controller keeps that copy current in the background, so a run usually has nothing left to send. Self-update from the controller with signed releases comes in a later milestone.
+The daemon announces itself on the network, pairs once with mutual TLS, and keeps a warm working copy per source folder. The controller keeps that copy current in the background, so a run usually has nothing left to send, and keeps every worker on its newest signed release.
 
-Status: milestone 3 of 6 (discovery and background sync). Self-update, Unity requirements and incremental player pulls come next.
+Status: milestone 4 of 6 (self-update). Unity requirements and incremental player pulls come next.
 
 ## Quick start
 
-On the worker (it needs `workgate` on `PATH`):
+On the worker (it needs `workgate`), once, as the user who will own the jobs, with `workfarm-launcher.exe` beside `workfarm.exe`:
 
 ```sh
-workfarm daemon                 # listens on TCP 47820
+workfarm install --release-key release.key.pub --stay-awake
 ```
+
+It copies both programs to `%LOCALAPPDATA%\Programs\workfarm`, registers a logon task for the launcher, adds firewall rules for TCP 47820 and UDP 5353 on private networks (the one administrator prompt) and starts it. From then on the worker updates itself. (`workfarm daemon` alone also works, without updates.)
 
 On your machine:
 
@@ -68,8 +70,18 @@ Controller:
   workfarm sync [--host <name>]  send the project's changes now
   workfarm watch [--idle <d>] [--stop | --status]
 
+Releases (controller):
+  workfarm release keygen <key file>
+  workfarm release build --version <x.y.z> [--launcher] [--os <os>] [--arch <arch>]
+  workfarm release add [--kind daemon|launcher] [--version <x.y.z>] <binary>
+  workfarm release list
+  workfarm update [--host <name>]      offer releases now; show versions, staged, failures
+  workfarm rollback --to <x.y.z> [--host <name>] [--reason <text>]
+
 Worker:
-  workfarm daemon [--listen <addr>] [--workgate <path>] [--stay-awake]
+  workfarm install --release-key <file>.pub [--workgate <path>] [--stay-awake]
+  workfarm release trust <file>.pub
+  workfarm daemon [--listen <addr>] [--workgate <path>] [--stay-awake] [--no-announce]
   workfarm pending [--open [<duration>]]
   workfarm approve <code> | workfarm reject <code>
   workfarm unpair --controller <id>
@@ -117,9 +129,27 @@ While a job runs, the daemon blocks idle sleep on Windows. The display can still
 
 If the daemon itself stops (sign-out, reboot, crash), the jobs it was running end with it: workgate's Job Object takes the command down and the queue frees the working copy. When the daemon starts again it marks them `lost`; their logs end where the worker stopped, and `workfarm results` still fetches them. Resubmit a lost job.
 
+## Self-update
+
+A worker runs `workfarm-launcher`, a small program at a fixed path that starts the daemon from `%LOCALAPPDATA%\Programs\workfarm\workfarm.exe`, keeps it running, and swaps versions. It has no workfarm protocol in it, so it rarely changes.
+
+1. **Release.** `workfarm release build --version 0.5.0` builds the daemon and signs a manifest (kind, version, protocol range, platform, SHA-256, size) with an ECDSA P-256 release key, separate from every pairing certificate. Releases live in the controller's `releases\` folder.
+2. **Offer.** Whenever the controller connects to a worker that runs an older version, it offers the release. The daemon checks the signature against the release key it was installed with, refuses anything not newer, for another platform, or marked bad, and takes the binary into `versions\<version>\`, checking hash and size.
+3. **Drain.** At the first idle moment (no job running or queued, none submitted for 30 seconds), or after 6 hours at the latest, the daemon stops taking jobs and waits for running ones to end. A submission meanwhile gets `updating`, and `workfarm run` waits and resubmits. Background sync goes on.
+4. **Swap and health check.** The launcher stops the daemon, copies the new version over the fixed path (firewall rules name it), and starts it. It must say hello with the right version, report ready, and accept on its port within 30 seconds, and keep running for 2 minutes.
+5. **Rollback.** Otherwise the launcher puts the previous version back, marks the new one bad so it is never retried, and the daemon tells the next controller that connects why the update failed. The last two versions stay on disk.
+
+Going back on purpose is `workfarm rollback --to <version>`: a signed instruction, valid for an hour and for one worker, that marks the version it leaves as bad. A launcher release (`release build --launcher`) is applied by the rename trick: the running launcher becomes `.old`, the new one starts through the logon task and takes over, and if it does not within a minute the old one goes back.
+
+The launcher holds the machine awake (no idle sleep) from the moment it stops a daemon until the next one is healthy, and through a hand-over to a newer launcher, so a restart never lets the worker fall asleep. With `--stay-awake` it also holds it awake on AC power the whole time.
+
+The Handshake and Update calls are frozen: future daemons keep accepting them unchanged, so an old daemon can always be brought to the newest release, even when it shares no other protocol version with the controller.
+
+The release key decides who can publish. Whoever holds it can run code on every worker that trusts it, so keep it off workers and out of repositories. `release keygen` makes a key file, suited to tests and unattended setups.
+
 ## Security
 
-Discovery (later) only says where a daemon is; trust comes only from pairing. Both sides pin each other's self-signed certificate, and every connection is mutual TLS 1.3 against the pins. An unknown controller is dropped during the TLS handshake unless the worker's pairing window is open: while no controller is paired yet, or for 15 minutes after `workfarm pending --open`. Even then it can only request pairing; a person at the worker approves the code, which covers both certificates, so a machine in the middle shows a different code.
+Discovery only says where a daemon is; trust comes only from pairing. Both sides pin each other's self-signed certificate, and every connection is mutual TLS 1.3 against the pins. An unknown controller is dropped during the TLS handshake unless the worker's pairing window is open: while no controller is paired yet, or for 15 minutes after `workfarm pending --open`. Even then it can only request pairing; a person at the worker approves the code, which covers both certificates, so a machine in the middle shows a different code.
 
 The allowlist guards against mistakes, not against a paired controller: it travels in the snapshot. Pair only controllers you trust to run code on the worker. The daemon runs as the logged-in user and writes only inside its data folder.
 
@@ -128,12 +158,15 @@ The allowlist guards against mistakes, not against a paired controller: it trave
 `%LOCALAPPDATA%\workfarm` (or `$WORKFARM_HOME`):
 
 - `controller\` identity, `hosts.toml` (paired workers, also the manual host list), hash cache, store.
-- `daemon\` identity, `controllers.json`, pending requests, store, `work\<controller>\<slug>\` working copies, `jobs\<id>\` logs and results.
+- `daemon\` identity, `controllers.json`, pending requests, `release.pub`, store, `work\<controller>\<slug>\` working copies, `jobs\<id>\` logs and results.
+- `launcher\state.json` active and previous versions, bad versions, the last failed update; `launcher.log`, `daemon.log`.
+
+Programs: `%LOCALAPPDATA%\Programs\workfarm\` holds `workfarm.exe` (the running daemon), `workfarm-launcher.exe` and `versions\`.
 
 ## Building
 
 ```sh
-go build ./cmd/workfarm
+go build ./cmd/workfarm ./cmd/workfarm-launcher
 go test ./...
 ```
 

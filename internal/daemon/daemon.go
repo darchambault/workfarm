@@ -5,6 +5,7 @@ package daemon
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -29,7 +30,9 @@ import (
 	"github.com/darchambault/workfarm/internal/fsutil"
 	"github.com/darchambault/workfarm/internal/identity"
 	"github.com/darchambault/workfarm/internal/jobs"
+	"github.com/darchambault/workfarm/internal/launcher"
 	"github.com/darchambault/workfarm/internal/project"
+	"github.com/darchambault/workfarm/internal/release"
 	"github.com/darchambault/workfarm/internal/store"
 	"github.com/darchambault/workfarm/internal/sysinfo"
 	"github.com/darchambault/workfarm/internal/transport"
@@ -52,6 +55,9 @@ type Config struct {
 	Log      *log.Logger
 	// NoAnnounce keeps the daemon off mDNS; manual host lists still work.
 	NoAnnounce bool
+	// Launcher is the workfarm-launcher that started the daemon, which
+	// installs updates; nil when the daemon runs on its own.
+	Launcher *launcher.Client
 }
 
 // Daemon is a running worker.
@@ -63,6 +69,9 @@ type Daemon struct {
 	hostName string
 
 	queue queueReader
+
+	releaseKey *ecdsa.PublicKey // nil: no updates accepted
+	upd        updater
 
 	mu      sync.Mutex
 	running map[string]*proc // job id -> its live workgate process
@@ -103,9 +112,20 @@ func New(cfg Config) (*Daemon, error) {
 		hostName: host,
 		running:  map[string]*proc{},
 	}
+	d.upd.quit = make(chan struct{})
+	if d.releaseKey, err = release.LoadPublic(d.releaseKeyFile()); err != nil {
+		return nil, err
+	}
 	d.blobs.CleanTemp()
 	d.recover()
 	return d, nil
+}
+
+func (d *Daemon) launcherVersion() string {
+	if d.cfg.Launcher == nil {
+		return ""
+	}
+	return d.cfg.Launcher.Launcher
 }
 
 // ID is the daemon's certificate fingerprint.
@@ -197,12 +217,39 @@ func (d *Daemon) ServeListener(ctx context.Context, lis net.Listener) error {
 	wfpb.RegisterStoreServer(srv, &storeSvc{d: d})
 	wfpb.RegisterJobsServer(srv, &jobsSvc{d: d})
 	wfpb.RegisterWorkerServer(srv, &workerSvc{d: d})
+	wfpb.RegisterUpdateServer(srv, &updateSvc{d: d})
 	d.cfg.Log.Printf("workfarm daemon %s listening on %s, id %s", version.Version, lis.Addr(), identity.Short(d.id.Fingerprint))
+	if d.releaseKey == nil {
+		d.cfg.Log.Printf("no release key is set (%s): updates are refused", d.releaseKeyFile())
+	}
 	go func() {
-		<-ctx.Done()
-		srv.GracefulStop()
+		select {
+		case <-ctx.Done():
+		case <-d.upd.quit:
+		}
+		stopped := make(chan struct{})
+		go func() { srv.GracefulStop(); close(stopped) }()
+		select {
+		case <-stopped:
+		case <-time.After(5 * time.Second):
+			srv.Stop()
+		}
 	}()
-	return srv.Serve(lis)
+	if cl := d.cfg.Launcher; cl != nil {
+		go d.runUpdater(ctx)
+		if tcp, ok := lis.Addr().(*net.TCPAddr); ok {
+			if err := cl.Ready(tcp.Port); err != nil {
+				d.cfg.Log.Printf("tell the launcher the daemon is ready: %v", err)
+			}
+		}
+	}
+	err := srv.Serve(lis)
+	select {
+	case <-d.upd.quit:
+		return nil
+	default:
+	}
+	return err
 }
 
 // pairingOnly are the methods an unpinned controller may call, and only
@@ -251,14 +298,17 @@ type handshake struct {
 
 func (h *handshake) Hello(ctx context.Context, req *wfpb.HelloRequest) (*wfpb.HelloResponse, error) {
 	return &wfpb.HelloResponse{
-		Version:     version.Version,
-		ProtocolMin: version.ProtocolMin,
-		ProtocolMax: version.ProtocolMax,
-		Protocol:    version.Negotiate(req.ProtocolMin, req.ProtocolMax),
-		DaemonId:    h.d.id.Fingerprint,
-		HostName:    h.d.hostName,
-		Os:          runtime.GOOS,
-		Arch:        runtime.GOARCH,
+		Version:         version.Version,
+		ProtocolMin:     version.ProtocolMin,
+		ProtocolMax:     version.ProtocolMax,
+		Protocol:        version.Negotiate(req.ProtocolMin, req.ProtocolMax),
+		DaemonId:        h.d.id.Fingerprint,
+		HostName:        h.d.hostName,
+		Os:              runtime.GOOS,
+		Arch:            runtime.GOARCH,
+		LauncherVersion: h.d.launcherVersion(),
+		ReleaseKey:      release.KeyID(h.d.releaseKey),
+		UpdateFailure:   h.d.failureFor(peerID(ctx)),
 	}, nil
 }
 
@@ -412,6 +462,9 @@ func (j *jobsSvc) Submit(ctx context.Context, req *wfpb.SubmitRequest) (*wfpb.Su
 	cid := peerID(ctx)
 	if len(req.Command) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "no command")
+	}
+	if err := d.refuseJobs(); err != nil {
+		return nil, err
 	}
 	if req.Source == nil || req.Source.Path == "" {
 		return nil, status.Error(codes.InvalidArgument, "no source folder")

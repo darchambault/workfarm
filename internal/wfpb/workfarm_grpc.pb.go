@@ -132,6 +132,226 @@ var Handshake_ServiceDesc = grpc.ServiceDesc{
 }
 
 const (
+	Update_Offer_FullMethodName    = "/workfarm.v1.Update/Offer"
+	Update_Upload_FullMethodName   = "/workfarm.v1.Update/Upload"
+	Update_Status_FullMethodName   = "/workfarm.v1.Update/Status"
+	Update_Rollback_FullMethodName = "/workfarm.v1.Update/Rollback"
+)
+
+// UpdateClient is the client API for Update service.
+//
+// For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
+type UpdateClient interface {
+	// Offer a release; the daemon says whether it wants the binary.
+	Offer(ctx context.Context, in *UpdateOffer, opts ...grpc.CallOption) (*OfferReply, error)
+	// Send the binary of a release the daemon wants. The first chunk carries
+	// the signed manifest; the daemon checks it, the hash and the size, and
+	// installs the release once it is idle.
+	Upload(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[UpdateChunk, UpdateStatus], error)
+	Status(ctx context.Context, in *UpdateStatusRequest, opts ...grpc.CallOption) (*UpdateStatus, error)
+	// A signed instruction to go back to an earlier version on disk.
+	Rollback(ctx context.Context, in *RollbackRequest, opts ...grpc.CallOption) (*UpdateStatus, error)
+}
+
+type updateClient struct {
+	cc grpc.ClientConnInterface
+}
+
+func NewUpdateClient(cc grpc.ClientConnInterface) UpdateClient {
+	return &updateClient{cc}
+}
+
+func (c *updateClient) Offer(ctx context.Context, in *UpdateOffer, opts ...grpc.CallOption) (*OfferReply, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(OfferReply)
+	err := c.cc.Invoke(ctx, Update_Offer_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *updateClient) Upload(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[UpdateChunk, UpdateStatus], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &Update_ServiceDesc.Streams[0], Update_Upload_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[UpdateChunk, UpdateStatus]{ClientStream: stream}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type Update_UploadClient = grpc.ClientStreamingClient[UpdateChunk, UpdateStatus]
+
+func (c *updateClient) Status(ctx context.Context, in *UpdateStatusRequest, opts ...grpc.CallOption) (*UpdateStatus, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(UpdateStatus)
+	err := c.cc.Invoke(ctx, Update_Status_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *updateClient) Rollback(ctx context.Context, in *RollbackRequest, opts ...grpc.CallOption) (*UpdateStatus, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(UpdateStatus)
+	err := c.cc.Invoke(ctx, Update_Rollback_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// UpdateServer is the server API for Update service.
+// All implementations must embed UnimplementedUpdateServer
+// for forward compatibility.
+type UpdateServer interface {
+	// Offer a release; the daemon says whether it wants the binary.
+	Offer(context.Context, *UpdateOffer) (*OfferReply, error)
+	// Send the binary of a release the daemon wants. The first chunk carries
+	// the signed manifest; the daemon checks it, the hash and the size, and
+	// installs the release once it is idle.
+	Upload(grpc.ClientStreamingServer[UpdateChunk, UpdateStatus]) error
+	Status(context.Context, *UpdateStatusRequest) (*UpdateStatus, error)
+	// A signed instruction to go back to an earlier version on disk.
+	Rollback(context.Context, *RollbackRequest) (*UpdateStatus, error)
+	mustEmbedUnimplementedUpdateServer()
+}
+
+// UnimplementedUpdateServer must be embedded to have
+// forward compatible implementations.
+//
+// NOTE: this should be embedded by value instead of pointer to avoid a nil
+// pointer dereference when methods are called.
+type UnimplementedUpdateServer struct{}
+
+func (UnimplementedUpdateServer) Offer(context.Context, *UpdateOffer) (*OfferReply, error) {
+	return nil, status.Error(codes.Unimplemented, "method Offer not implemented")
+}
+func (UnimplementedUpdateServer) Upload(grpc.ClientStreamingServer[UpdateChunk, UpdateStatus]) error {
+	return status.Error(codes.Unimplemented, "method Upload not implemented")
+}
+func (UnimplementedUpdateServer) Status(context.Context, *UpdateStatusRequest) (*UpdateStatus, error) {
+	return nil, status.Error(codes.Unimplemented, "method Status not implemented")
+}
+func (UnimplementedUpdateServer) Rollback(context.Context, *RollbackRequest) (*UpdateStatus, error) {
+	return nil, status.Error(codes.Unimplemented, "method Rollback not implemented")
+}
+func (UnimplementedUpdateServer) mustEmbedUnimplementedUpdateServer() {}
+func (UnimplementedUpdateServer) testEmbeddedByValue()                {}
+
+// UnsafeUpdateServer may be embedded to opt out of forward compatibility for this service.
+// Use of this interface is not recommended, as added methods to UpdateServer will
+// result in compilation errors.
+type UnsafeUpdateServer interface {
+	mustEmbedUnimplementedUpdateServer()
+}
+
+func RegisterUpdateServer(s grpc.ServiceRegistrar, srv UpdateServer) {
+	// If the following call panics, it indicates UnimplementedUpdateServer was
+	// embedded by pointer and is nil.  This will cause panics if an
+	// unimplemented method is ever invoked, so we test this at initialization
+	// time to prevent it from happening at runtime later due to I/O.
+	if t, ok := srv.(interface{ testEmbeddedByValue() }); ok {
+		t.testEmbeddedByValue()
+	}
+	s.RegisterService(&Update_ServiceDesc, srv)
+}
+
+func _Update_Offer_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(UpdateOffer)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(UpdateServer).Offer(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Update_Offer_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(UpdateServer).Offer(ctx, req.(*UpdateOffer))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Update_Upload_Handler(srv interface{}, stream grpc.ServerStream) error {
+	return srv.(UpdateServer).Upload(&grpc.GenericServerStream[UpdateChunk, UpdateStatus]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type Update_UploadServer = grpc.ClientStreamingServer[UpdateChunk, UpdateStatus]
+
+func _Update_Status_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(UpdateStatusRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(UpdateServer).Status(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Update_Status_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(UpdateServer).Status(ctx, req.(*UpdateStatusRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Update_Rollback_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RollbackRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(UpdateServer).Rollback(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Update_Rollback_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(UpdateServer).Rollback(ctx, req.(*RollbackRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+// Update_ServiceDesc is the grpc.ServiceDesc for Update service.
+// It's only intended for direct use with grpc.RegisterService,
+// and not to be introspected or modified (even as a copy)
+var Update_ServiceDesc = grpc.ServiceDesc{
+	ServiceName: "workfarm.v1.Update",
+	HandlerType: (*UpdateServer)(nil),
+	Methods: []grpc.MethodDesc{
+		{
+			MethodName: "Offer",
+			Handler:    _Update_Offer_Handler,
+		},
+		{
+			MethodName: "Status",
+			Handler:    _Update_Status_Handler,
+		},
+		{
+			MethodName: "Rollback",
+			Handler:    _Update_Rollback_Handler,
+		},
+	},
+	Streams: []grpc.StreamDesc{
+		{
+			StreamName:    "Upload",
+			Handler:       _Update_Upload_Handler,
+			ClientStreams: true,
+		},
+	},
+	Metadata: "workfarm.proto",
+}
+
+const (
 	Pairing_Request_FullMethodName = "/workfarm.v1.Pairing/Request"
 	Pairing_Status_FullMethodName  = "/workfarm.v1.Pairing/Status"
 )

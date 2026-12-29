@@ -25,6 +25,7 @@ import (
 	"github.com/darchambault/workfarm/internal/home"
 	"github.com/darchambault/workfarm/internal/identity"
 	"github.com/darchambault/workfarm/internal/jobs"
+	"github.com/darchambault/workfarm/internal/launcher"
 	"github.com/darchambault/workfarm/internal/store"
 	"github.com/darchambault/workfarm/internal/trust"
 	"github.com/darchambault/workfarm/internal/version"
@@ -57,13 +58,19 @@ On your machine (the controller):
   workfarm sync [--host <name>]                    send the project's changes to workers now
   workfarm watch [--stop | --status]               keep sending changes as files change
                                                    (run starts one in the background)
+  workfarm release keygen|build|add|list           sign releases that workers install
+  workfarm update [--host <name>]                  offer releases now; show each worker's version
+  workfarm rollback --to <version> [--host <name>] send a signed instruction to go back
 
   <job> is a job id or its last six characters. A job outlives the
   connection: if the controller stops or the network drops, the job keeps
   running and attach picks it up again.
 
 On a worker:
-  workfarm daemon [--listen <addr>] [--workgate <path>] [--stay-awake]
+  workfarm install --release-key <file>.pub [--workgate <path>] [--stay-awake]
+                                                   install the launcher and daemon, start at logon
+  workfarm release trust <file>.pub                accept releases signed by this key
+  workfarm daemon [--listen <addr>] [--workgate <path>] [--stay-awake] [--no-announce]
   workfarm pending [--open [<duration>]]           pairing requests, paired controllers
   workfarm approve <code>                          approve a pairing request
   workfarm reject <code>                           refuse a pairing request
@@ -105,6 +112,14 @@ func run(args []string) int {
 		return cmdDiscover(rest)
 	case "sync":
 		return cmdSync(rest)
+	case "release":
+		return cmdRelease(rest)
+	case "update":
+		return cmdUpdate(rest)
+	case "rollback":
+		return cmdRollback(rest)
+	case "install":
+		return cmdInstall(rest)
 	case "watch":
 		return cmdWatch(rest)
 	case "hosts":
@@ -708,15 +723,21 @@ func cmdDaemon(args []string) int {
 	listen := fs.String("listen", fmt.Sprintf(":%d", daemon.DefaultPort), "address to listen on")
 	wg := fs.String("workgate", os.Getenv("WORKFARM_WORKGATE"), "path to workgate (default: found on PATH)")
 	stayAwake := fs.Bool("stay-awake", false, "keep this machine from idle sleep while the daemon runs on AC power, not only during jobs")
+	noAnnounce := fs.Bool("no-announce", false, "do not announce this worker on the network (mDNS)")
 	if err := fs.Parse(args); err != nil || fs.NArg() != 0 {
 		return exitUsage
+	}
+	cl, err := launcher.FromEnv(version.Version)
+	if err != nil {
+		return fail(exitInternal, "%v", err)
 	}
 	exe, err := os.Executable()
 	if err != nil {
 		return fail(exitInternal, "%v", err)
 	}
 	r := root()
-	d, err := daemon.New(daemon.Config{Home: home.Daemon(r), RootHome: r, Listen: *listen, Workgate: *wg, Exe: exe})
+	d, err := daemon.New(daemon.Config{Home: home.Daemon(r), RootHome: r, Listen: *listen, Workgate: *wg, Exe: exe,
+		Launcher: cl, NoAnnounce: *noAnnounce})
 	if err != nil {
 		return fail(exitInternal, "%v", err)
 	}
