@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/cookiejar"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -192,6 +195,32 @@ func TestFarmRunsOnBothMachines(t *testing.T) {
 		t.Fatalf("exit %d\n%s", code, out)
 	}
 	has(t, out, "env: from the terminal", `[workgate] Acquired "gpu"`)
+	// The dashboard shows the output of a job from either machine.
+	f.dir = ""
+	link, code := f.cli("ui", "--print")
+	if code != 0 {
+		t.Fatal(link)
+	}
+	jar, _ := cookiejar.New(nil)
+	page := &http.Client{Jar: jar, Timeout: 20 * time.Second}
+	get := func(url string) string {
+		t.Helper()
+		res, err := page.Get(url)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		b, _ := io.ReadAll(res.Body)
+		return string(b)
+	}
+	link = strings.TrimSpace(link)
+	has(t, get(link), "<title>workfarm</title>")
+	for _, host := range []string{"near", "far"} {
+		id := f.queue("--host", host, "--", bin.testjob, "0", "sleep=1s")
+		f.until("it runs", func(s dispatch.Snapshot) bool { return job(s, id).State == dispatch.Running })
+		has(t, get(link[:strings.Index(link, "/open")]+"/api/jobs/"+id+"/log"), "before sleep", "after sleep")
+	}
+
 	// The queue never shows the environment.
 	f.queue("--", bin.testjob, "0", "sleep=2s")
 	if out, _ := f.cli("queue", "--json"); strings.Contains(out, "from the terminal") || !strings.Contains(out, "sleep") {

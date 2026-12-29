@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -70,7 +71,7 @@ func cmdRunner(args []string) int {
 		gate = p
 	}
 	dir := home.Runner(root())
-	place, err := localhttp.Listen(dir)
+	place, err := localhttp.Listen(dir, 0)
 	if errors.Is(err, localhttp.ErrRunning) {
 		return fail(1, "the runner is already running")
 	}
@@ -482,6 +483,36 @@ func describeJob(j dispatch.Job) string {
 		d += " [pinned to " + j.Spec.Pin + "]"
 	}
 	return d
+}
+
+// cmdUI opens the dashboard with a one-time key.
+func cmdUI(args []string) int {
+	fs := newFlags("ui")
+	show := fs.Bool("print", false, "print the link, which works once and for a minute, instead of opening it")
+	if err := fs.Parse(args); err != nil || fs.NArg() != 0 {
+		return exitUsage
+	}
+	link, err := farm.Client{Root: root()}.Dashboard(context.Background())
+	if err != nil {
+		return farmFailure(err)
+	}
+	if *show {
+		fmt.Println(link)
+		return 0
+	}
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "windows":
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", link)
+	case "darwin":
+		cmd = exec.Command("open", link)
+	default:
+		cmd = exec.Command("xdg-open", link)
+	}
+	if err := cmd.Start(); err != nil {
+		return fail(exitInternal, "could not open a browser: %v; `workfarm ui --print` prints the link", err)
+	}
+	return 0
 }
 
 func cmdPriority(args []string) int {

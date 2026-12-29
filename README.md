@@ -76,6 +76,7 @@ workfarm queue                                        # machines, running and wa
 workfarm move 6af71e illumia                          # send a waiting job elsewhere; `any` gives the choice back
 workfarm priority 6af71e 1
 workfarm pause illumia
+workfarm ui                                           # the same in a browser, live
 ```
 
 - A lock is released only when the machine says the job ended. A worker that drops off the network keeps its jobs and their locks until it is back.
@@ -84,7 +85,7 @@ workfarm pause illumia
 - A job runs with the project's files as they are when it starts, not when it was queued.
 - `run --direct` goes around the dispatcher. A worker takes jobs from it from protocol 2 on; an older one is shown as offline, with the reason.
 
-The dispatcher answers only on this machine, to programs that can read its token in your data folder.
+The dispatcher answers only on this machine, to programs that can read its token in your data folder. `workfarm ui` opens the dashboard with a link that works once. The page can cancel, move and rerun jobs that were submitted, but it cannot start a new command; every change made by hand is recorded.
 
 ## Commands
 

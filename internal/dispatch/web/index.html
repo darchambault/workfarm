@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>workfarm</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header>
+  <h1>workfarm</h1>
+  <p id="link" role="status">Connecting</p>
+</header>
+<p id="notice" role="alert" hidden></p>
+<main>
+  <section aria-labelledby="h-machines">
+    <h2 id="h-machines">Machines</h2>
+    <div id="machines"></div>
+  </section>
+  <form id="filters" role="search" aria-label="Filter jobs and locks">
+    <input id="f-text" type="search" placeholder="Search jobs" aria-label="Search jobs">
+    <select id="f-machine" aria-label="Machine"></select>
+    <select id="f-project" aria-label="Project"></select>
+    <select id="f-lock" aria-label="Lock or tag"></select>
+    <select id="f-state" aria-label="State"></select>
+    <button type="button" id="f-clear" hidden>Clear filters</button>
+  </form>
+  <section aria-labelledby="h-running"><h2 id="h-running">Running</h2><div id="running"></div></section>
+  <section aria-labelledby="h-queue"><h2 id="h-queue">Queue</h2><div id="queue"></div></section>
+  <section aria-labelledby="h-locks"><h2 id="h-locks">Locks</h2><div id="locks"></div></section>
+  <section aria-labelledby="h-ended"><h2 id="h-ended">Finished</h2><div id="ended"></div></section>
+  <section aria-labelledby="h-changes"><h2 id="h-changes">Manual changes</h2><div id="changes"></div></section>
+</main>
+<dialog id="job" aria-labelledby="job-title"></dialog>
+<script src="app.js"></script>
+</body>
+</html>

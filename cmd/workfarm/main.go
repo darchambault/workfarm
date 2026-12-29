@@ -78,6 +78,7 @@ With the dispatcher (one queue and one set of locks for every machine):
                                                    here, in the current folder
   workfarm queue [--machine <name>] [--recent <n>] [--json]
   workfarm monitor [--machine <name>]              the queue, kept up to date
+  workfarm ui [--print]                            open the dashboard in the browser
   workfarm priority <job> <1-5>                    move a waiting job in the queue
   workfarm move <job> <machine>|any                send a waiting job to one machine
   workfarm pause|resume <machine>                  stop or resume giving it new jobs
@@ -124,6 +125,8 @@ func run(args []string) int {
 		return cmdQueue(rest)
 	case "monitor":
 		return cmdMonitor(rest)
+	case "ui":
+		return cmdUI(rest)
 	case "priority":
 		return cmdPriority(rest)
 	case "move":

@@ -1,6 +1,7 @@
 package dispatch
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
@@ -31,6 +32,8 @@ type API struct {
 	now   func() time.Time
 	// Prepare, if set, completes a submitted Spec, or refuses it.
 	Prepare func(Spec) (Spec, error)
+	// Log, if set, copies a job's output to w, following it until the job ends.
+	Log func(ctx context.Context, j Job, w io.Writer) error
 
 	mu       sync.Mutex
 	keys     map[string]time.Time // one-time keys and when they expire
@@ -79,6 +82,8 @@ func NewAPI(d *Dispatcher, token string) (*API, error) {
 		j, err := d.Job(r.PathValue("id"))
 		answer(w, public(j), err)
 	})
+	a.mux.HandleFunc("GET /api/jobs/{id}/log", a.log)
+	a.mux.Handle("GET /", http.FileServerFS(page))
 	a.mux.HandleFunc("POST /api/jobs", a.submit)
 	a.mux.HandleFunc("POST /api/jobs/{id}/rerun", a.rerun)
 	a.mux.HandleFunc("POST /api/jobs/{id}/cancel", a.act("cancel", func(id string, _ body) (string, error) {
@@ -108,6 +113,8 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("X-Frame-Options", "DENY")
 	h.Set("Referrer-Policy", "no-referrer")
+	h.Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "+
+		"img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 	if r.Method == http.MethodGet && r.URL.Path == "/open" {
 		a.open(w, r)
 		return
@@ -323,6 +330,34 @@ func (a *API) events(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+}
+
+// log streams a job's output as plain text.
+func (a *API) log(w http.ResponseWriter, r *http.Request) {
+	j, err := a.d.Job(r.PathValue("id"))
+	if err == nil && (a.Log == nil || j.Runner == "") {
+		err = errors.New("the job has no output yet")
+	}
+	if err != nil {
+		answer(w, nil, err)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	fw := flushWriter{w}
+	if err := a.Log(r.Context(), j, fw); err != nil && r.Context().Err() == nil {
+		fmt.Fprintf(fw, "\n[workfarm] the output stops here: %v\n", err)
+	}
+}
+
+// flushWriter sends every write at once.
+type flushWriter struct{ w http.ResponseWriter }
+
+func (f flushWriter) Write(p []byte) (int, error) {
+	n, err := f.w.Write(p)
+	if fl, ok := f.w.(http.Flusher); ok {
+		fl.Flush()
+	}
+	return n, err
 }
 
 func limit(r *http.Request) int {

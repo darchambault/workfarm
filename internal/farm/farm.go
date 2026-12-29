@@ -24,6 +24,9 @@ import (
 	"github.com/darchambault/workfarm/internal/trust"
 )
 
+// Port is where the dispatcher answers, if nothing else on this machine does.
+const Port = 47821
+
 // Options configures Serve.
 type Options struct {
 	Root       string // the data root
@@ -57,7 +60,7 @@ func Serve(ctx context.Context, o Options) error {
 	dir := home.Dispatcher(o.Root)
 	// The place comes first: two dispatchers on one queue would each give the
 	// same locks out.
-	l, err := localhttp.Listen(dir)
+	l, err := localhttp.Listen(dir, Port)
 	if err != nil {
 		return err
 	}
@@ -77,7 +80,7 @@ func Serve(ctx context.Context, o Options) error {
 		l.Close()
 		return err
 	}
-	api.Prepare = s.prepare
+	api.Prepare, api.Log = s.prepare, s.copyLog
 
 	ctx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
@@ -165,7 +168,7 @@ func (s *server) prepare(j dispatch.Spec) (dispatch.Spec, error) {
 		}
 		j.Pin = name
 	}
-	j.Allow, j.Runners = "", nil
+	j.Allow, j.Runners, j.RuledOut = "", nil, nil
 	cfg, entry, root, err := listed(j.Dir, j.Command)
 	if err != nil {
 		return j, err
@@ -175,6 +178,7 @@ func (s *server) prepare(j dispatch.Spec) (dispatch.Spec, error) {
 			return j, fmt.Errorf("only a command listed in the project's %s can run on %s: add an [[allow]] entry that matches it", project.FileName, j.Pin)
 		}
 		j.Runners = []string{s.Name}
+		j.RuledOut = []string{"every other machine: the command is not listed in a " + project.FileName}
 		return j, nil
 	}
 	resolved, err := entry.ResolveUnity(func(rel string) ([]byte, error) {
@@ -214,6 +218,7 @@ func (s *server) prepare(j dispatch.Spec) (dispatch.Spec, error) {
 			j.Runners = append(j.Runners, r.Name)
 		}
 	}
+	j.RuledOut = why
 	if j.Pin != "" && !slices.Contains(j.Runners, j.Pin) {
 		return j, fmt.Errorf("%s cannot run %q (%s)", j.Pin, entry.Name, strings.Join(why, "; "))
 	}

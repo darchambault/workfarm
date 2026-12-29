@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -196,4 +197,35 @@ func (w *Worker) Stop(ctx context.Context, id string) error {
 		return errors.New(statusMessage(err))
 	}
 	return nil
+}
+
+// CopyLog copies a job's output from the worker that has it, following it
+// until the job ends.
+func (c *Controller) CopyLog(ctx context.Context, h trust.Host, id string, out io.Writer) error {
+	conn, err := c.Connect(ctx, h)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	stream, err := conn.Jobs.Attach(ctx, &wfpb.AttachRequest{JobId: id})
+	if err != nil {
+		return errors.New(statusMessage(err))
+	}
+	for {
+		ev, err := stream.Recv()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return errors.New(statusMessage(err))
+		}
+		switch e := ev.Event.(type) {
+		case *wfpb.AttachEvent_Output:
+			if _, err := out.Write(e.Output); err != nil {
+				return err
+			}
+		case *wfpb.AttachEvent_End:
+			return nil
+		}
+	}
 }

@@ -72,6 +72,8 @@ type Spec struct {
 	Claims   []Claim  `json:"claims,omitempty"`
 	// Runners that can run the job; empty means any.
 	Runners []string `json:"runners,omitempty"`
+	// RuledOut says why the other machines cannot, for people to read.
+	RuledOut []string `json:"ruled_out,omitempty"`
 	// Pin, when set, is the only runner that may take the job, even while
 	// that runner is paused.
 	Pin string `json:"pin,omitempty"`

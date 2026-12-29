@@ -189,3 +189,15 @@ func (c Client) FollowLocal(ctx context.Context, j dispatch.Job, out io.Writer) 
 	})
 	return j, err
 }
+
+// Dashboard returns a link that opens the dashboard once, within a minute.
+func (c Client) Dashboard(ctx context.Context) (string, error) {
+	var k struct {
+		Key string `json:"key"`
+	}
+	if err := c.call(ctx, http.MethodPost, "/api/key", nil, &k); err != nil {
+		return "", err
+	}
+	base, err := localhttp.Client{Dir: home.Dispatcher(c.Root)}.URL()
+	return base + "/open?key=" + k.Key, err
+}

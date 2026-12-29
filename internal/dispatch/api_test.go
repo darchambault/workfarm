@@ -2,6 +2,7 @@ package dispatch
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -167,4 +168,32 @@ func TestAPIEvents(t *testing.T) {
 	if s := next(); len(s.Jobs) != 1 || s.Jobs[0].Runner != "aurora" {
 		t.Fatalf("second event: %+v", s)
 	}
+}
+
+func TestDashboardPage(t *testing.T) {
+	f := newFarm(t, "aurora")
+	a, c := serve(t, f)
+	a.Log = func(_ context.Context, j Job, w io.Writer) error {
+		_, err := io.WriteString(w, "output of "+j.ID)
+		return err
+	}
+	b, _ := c.browser()
+	stranger := &client{t: t, base: c.base, http: c.http}
+	for _, p := range []string{"/", "/app.js", "/app.css"} {
+		stranger.want(401, "GET", p, "")
+		b.want(200, "GET", p, "")
+	}
+	res, err := b.http.Get(c.base + "/")
+	f.ok(err)
+	res.Body.Close()
+	if csp := res.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "default-src 'none'") {
+		t.Errorf("policy: %q", csp)
+	}
+	id := f.submit(Spec{}, "gpu")
+	waiting := f.submit(Spec{}, "gpu")
+	stranger.want(401, "GET", "/api/jobs/"+id+"/log", "")
+	if out := b.want(200, "GET", "/api/jobs/"+id+"/log", ""); out != "output of "+id {
+		t.Errorf("log: %q", out)
+	}
+	b.want(400, "GET", "/api/jobs/"+waiting+"/log", "")
 }

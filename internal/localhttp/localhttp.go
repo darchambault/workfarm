@@ -46,7 +46,10 @@ type Listener struct {
 
 // Listen takes the folder's place and opens a port. Nobody can find it until
 // Serve.
-func Listen(dir string) (*Listener, error) {
+//
+// port is the one to use if it is free, so that a page in a browser finds the
+// server again after a restart; 0 means any.
+func Listen(dir string, port int) (*Listener, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
@@ -57,7 +60,10 @@ func Listen(dir string) (*Listener, error) {
 	if !ok {
 		return nil, ErrRunning
 	}
-	l, err := net.Listen("tcp", "127.0.0.1:0")
+	l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil && port != 0 {
+		l, err = net.Listen("tcp", "127.0.0.1:0")
+	}
 	if err != nil {
 		unlock()
 		return nil, err
@@ -98,6 +104,15 @@ func (l *Listener) Serve(ctx context.Context, h http.Handler) error {
 // Client calls the server of a folder. It reads the address anew for every
 // call, so it outlives a restart of the server.
 type Client struct{ Dir string }
+
+// URL is where the server answers.
+func (c Client) URL() (string, error) {
+	var ep endpoint
+	if err := fsutil.ReadJSON(endpointFile(c.Dir), &ep); err != nil {
+		return "", ErrNotRunning
+	}
+	return "http://" + ep.Addr, nil
+}
 
 var transport = &http.Transport{Proxy: nil, IdleConnTimeout: 30 * time.Second}
 
