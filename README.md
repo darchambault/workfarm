@@ -62,9 +62,12 @@ The dispatcher replaces workgate with one queue and one set of locks for this ma
 It is off until you start it, as two programs on your own machine, so that the dispatcher can be restarted while jobs run:
 
 ```sh
-workfarm dispatcher
-workfarm runner                 # this machine's own runner; its jobs end if it stops
+workfarm start                  # both, in the background; each is started again if it fails
+workfarm start --at-logon       # and at every logon (Windows); --not-at-logon ends that
+workfarm stop                   # refuses to stop the runner while it runs jobs, unless --force
 ```
+
+`workfarm dispatcher` and `workfarm runner` run them in a terminal instead.
 
 While the dispatcher runs, `workfarm run` queues with it:
 
@@ -84,6 +87,15 @@ workfarm ui                                           # the same in a browser, l
 - If a runner stops, its jobs are lost, are shown as lost, and free their locks when the runner is back.
 - A job runs with the project's files as they are when it starts, not when it was queued.
 - `run --direct` goes around the dispatcher. A worker takes jobs from it from protocol 2 on; an older one is shown as offline, with the reason.
+
+Once every machine is on the dispatcher, workgate itself can go:
+
+```sh
+workfarm replace-workgate         # only while workgate's queue is empty
+workfarm replace-workgate --undo  # only while the dispatcher's queue is empty
+```
+
+This puts a stand-in in the place of the `workgate` program and keeps the real one beside it as `workgate-original`. The stand-in takes the same arguments and sends the work to the dispatcher, so scripts that call `workgate run` need no change: the command runs on this machine, in the same folder, with the resources it names; output, error output and exit code come back as before; and it is stopped when the script is interrupted, or within about a minute when the script is killed. If the dispatcher is not running, the stand-in waits for it. Two differences: the command gets no console input, and it runs under the runner, not under the script.
 
 The dispatcher answers only on this machine, to programs that can read its token in your data folder. `workfarm ui` opens the dashboard with a link that works once. The page can cancel, move and rerun jobs that were submitted, but it cannot start a new command; every change made by hand is recorded.
 

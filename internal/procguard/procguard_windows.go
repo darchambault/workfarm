@@ -98,3 +98,17 @@ func (g *Guard) killMember(pid uint32) bool {
 }
 
 var isProcessInJob = windows.NewLazySystemDLL("kernel32.dll").NewProc("IsProcessInJob")
+
+// FixBatch makes a command that is a batch file start correctly whatever its
+// path and arguments hold. Call it after Setup.
+func FixBatch(cmd *exec.Cmd) {
+	if !isBatch(cmd.Path) {
+		return
+	}
+	comspec, err := exec.LookPath("cmd.exe")
+	if err != nil {
+		return
+	}
+	cmd.SysProcAttr.CmdLine = batchLine(comspec, cmd.Path, cmd.Args[1:])
+	cmd.Path = comspec
+}

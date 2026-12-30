@@ -77,6 +77,13 @@ type Spec struct {
 	// Pin, when set, is the only runner that may take the job, even while
 	// that runner is paused.
 	Pin string `json:"pin,omitempty"`
+	// Here runs the command exactly as given: on the dispatcher's machine, in
+	// Dir, with the named claims only, even if a project lists it.
+	Here bool `json:"here,omitempty"`
+	// Split keeps the command's error output apart from its output.
+	Split bool `json:"split,omitempty"`
+	// Tied cancels the job when the command that submitted it is gone.
+	Tied bool `json:"tied,omitempty"`
 	// Rerun puts a lost job back in the queue, once.
 	Rerun bool `json:"rerun,omitempty"`
 }

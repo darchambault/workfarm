@@ -250,11 +250,11 @@ function render() {
     td("num", j.started ? lasted(new Date(j.ended) - new Date(j.started)) : ""), td("num", clock(j.ended)),
     td("acts", confirmed("end-rerun-" + j.id, "Run again", "Really run it?", () => jobAct(j, "rerun"))))), nothing("No job has ended yet.")));
 
-  const words = { pin: c => c.detail ? `sent to ${c.detail} only` : "any machine again", priority: c => `priority ${c.detail}`, cancel: () => "canceled",
+  const words = { pin: c => c.detail ? `sent to ${c.detail} only` : "any machine again", priority: c => `priority ${c.detail}`, cancel: c => "canceled" + (c.detail ? ": " + c.detail : ""),
     rerun: c => `run again as ${short(c.detail)}`, pause: c => c.detail === "true" ? "paused" : "resumed" };
   $("changes").replaceChildren(table(["When", "What", "Change", "From"], changes.slice(0, 20).map(c => el("tr", {},
     td("num", clock(c.at)), td("wide", c.action === "pause" ? c.target : idLink(c.target, "chg" + c.at)),
-    td("", (words[c.action] || (() => c.action))(c)), td("", c.from === "dashboard" ? "this page" : "a command"))), "Nothing was changed by hand."));
+    td("", (words[c.action] || (() => c.action))(c)), td("", { dashboard: "this page", dispatcher: "the dispatcher" }[c.from] || "a command"))), "Nothing was changed by hand."));
 
   drawJob();
   if (key) { const again = document.querySelector(`[data-key="${CSS.escape(key)}"]`); if (again) again.focus({ preventScroll: true }); }

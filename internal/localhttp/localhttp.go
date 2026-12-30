@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -27,6 +28,8 @@ var ErrNotRunning = errors.New("not running")
 
 // ErrRunning means that the folder's server runs already.
 var ErrRunning = errors.New("already running")
+
+const shutdownPath = "/shutdown"
 
 type endpoint struct {
 	Addr  string `json:"addr"`
@@ -91,6 +94,18 @@ func (l *Listener) Serve(ctx context.Context, h http.Handler) error {
 		return err
 	}
 	defer os.Remove(endpointFile(l.dir))
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	inner := h
+	h = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == shutdownPath &&
+			subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+l.Token)) == 1 {
+			io.WriteString(w, "{}")
+			time.AfterFunc(100*time.Millisecond, cancel) // after the answer
+			return
+		}
+		inner.ServeHTTP(w, r)
+	})
 	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second,
 		BaseContext: func(net.Listener) context.Context { return ctx }}
 	stop := context.AfterFunc(ctx, func() { srv.Close() })
@@ -104,6 +119,28 @@ func (l *Listener) Serve(ctx context.Context, h http.Handler) error {
 // Client calls the server of a folder. It reads the address anew for every
 // call, so it outlives a restart of the server.
 type Client struct{ Dir string }
+
+// Shutdown asks the server to end, and waits until it has.
+func (c Client) Shutdown(ctx context.Context) error {
+	if err := c.Call(ctx, http.MethodPost, shutdownPath, nil, nil); err != nil {
+		return err
+	}
+	for {
+		unlock, ok, err := fsutil.TryLock(filepath.Join(c.Dir, "lock"))
+		if ok {
+			unlock()
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
 
 // URL is where the server answers.
 func (c Client) URL() (string, error) {

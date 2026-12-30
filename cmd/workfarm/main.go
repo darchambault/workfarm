@@ -33,6 +33,7 @@ import (
 	"github.com/darchambault/workfarm/internal/trust"
 	"github.com/darchambault/workfarm/internal/version"
 	"github.com/darchambault/workfarm/internal/wfpb"
+	"github.com/darchambault/workfarm/internal/wgstatus"
 )
 
 // Exit codes for workfarm's own failures. A run otherwise exits with the
@@ -70,6 +71,11 @@ On your machine (the controller):
 With the dispatcher (one queue and one set of locks for every machine):
   workfarm dispatcher [--name <name>]              run the dispatcher on this machine
   workfarm runner [--workgate <path>|auto|none]    run this machine's own runner beside it
+  workfarm start [--at-logon | --not-at-logon]     start both in the background, and keep them
+                                                   running; Windows can do it at every logon
+  workfarm stop [--force]                          stop both; running jobs here end with --force
+  workfarm replace-workgate [--undo]               put a stand-in in workgate's place that sends
+                                                   its work to the dispatcher, or take it away
   workfarm run [--host <machine>] [--resource <name>[,<name>...]]... [--tag <name>]...
                [--block-tag <name>]... [--block-all] [--priority <1-5>] [--label <text>]
                [--detach] [--direct] -- <command> [args...]
@@ -109,6 +115,9 @@ func main() {
 }
 
 func run(args []string) int {
+	if name := strings.ToLower(filepath.Base(os.Args[0])); strings.TrimSuffix(name, ".exe") == "workgate" {
+		return standIn(args)
+	}
 	if len(args) == 0 {
 		fmt.Fprint(os.Stderr, usage)
 		return exitUsage
@@ -121,6 +130,14 @@ func run(args []string) int {
 		return cmdDispatcher(rest)
 	case "runner":
 		return cmdRunner(rest)
+	case "start":
+		return cmdStart(rest)
+	case "stop":
+		return cmdStop(rest)
+	case "keep":
+		return cmdKeep(rest)
+	case "replace-workgate":
+		return cmdReplaceWorkgate(rest)
 	case "queue":
 		return cmdQueue(rest)
 	case "monitor":
@@ -266,7 +283,18 @@ func cmdRun(args []string) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	if cl := (farm.Client{Root: root()}); !*direct && cl.Running(ctx) {
+	gate, gateErr := exec.LookPath("workgate")
+	replaced := gateErr == nil && wgstatus.StandIn(gate)
+	if replaced && *direct {
+		return fail(exitUsage, "--direct would go around the locks: workfarm has replaced workgate on this machine")
+	}
+	cl := farm.Client{Root: root()}
+	if replaced {
+		if err := waitForDispatcher(ctx, cl, say); err != nil {
+			return fail(exitTransport, "%v", err)
+		}
+	}
+	if !*direct && cl.Running(ctx) {
 		s := dispatch.Spec{Command: command, Label: *label, Priority: *priority, Claims: needs.claims(), Pulls: pulls, Pin: *host}
 		if s.Pin == "auto" {
 			s.Pin = ""
@@ -276,8 +304,8 @@ func cmdRun(args []string) int {
 	if len(needs.claims()) > 0 || *priority != 0 || *label != "" {
 		return fail(exitUsage, "--resource, --tag, --block-tag, --block-all, --priority and --label need the dispatcher: start it with `workfarm dispatcher`")
 	}
-	if wg, err := exec.LookPath("workgate"); err == nil {
-		c.LocalWorkgate = wg
+	if gateErr == nil {
+		c.LocalWorkgate = gate
 	}
 	res, err := c.Run(ctx, controller.RunOptions{Host: *host, Pulls: pulls, Command: command, Detach: *detach,
 		AfterSend: func(root string) { startWatcher(c, root) }})

@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 	"time"
 
@@ -163,28 +162,30 @@ func (c Client) Watch(ctx context.Context, id string, f func(dispatch.Job) bool)
 	}
 }
 
+// Alive tells the dispatcher that the submitter of a tied job is still there.
+func (c Client) Alive(ctx context.Context, id string) error {
+	return c.act(ctx, id, "alive", map[string]any{})
+}
+
+// LocalErr is where the error output is of a job that has it apart.
+func (c Client) LocalErr(id string) string { return runner.ErrPath(home.Runner(c.Root), id) }
+
 // LocalLog is where the log of a job run on this machine is.
 func (c Client) LocalLog(id string) string { return runner.LogPath(home.Runner(c.Root), id) }
 
 // FollowLocal copies a local job's log to out until the job ends, and returns
 // how it ended. It returns early, with a job that has not ended, if the job
-// went back to the queue.
-func (c Client) FollowLocal(ctx context.Context, j dispatch.Job, out io.Writer) (dispatch.Job, error) {
-	var f *os.File
-	defer func() {
-		if f != nil {
-			f.Close()
-		}
-	}()
+// went back to the queue. errOut gets the error output of a job that has it
+// apart.
+func (c Client) FollowLocal(ctx context.Context, j dispatch.Job, out, errOut io.Writer) (dispatch.Job, error) {
+	logs := []*tail{{path: c.LocalLog(j.ID)}, {path: c.LocalErr(j.ID)}}
+	defer logs[0].close()
+	defer logs[1].close()
 	attempt := j.Attempt
 	err := c.Watch(ctx, j.ID, func(now dispatch.Job) bool {
 		j = now
-		if f == nil {
-			f, _ = os.Open(c.LocalLog(j.ID))
-		}
-		if f != nil {
-			io.Copy(out, f)
-		}
+		logs[0].copy(out)
+		logs[1].copy(errOut)
 		return j.State.Held() && j.Attempt == attempt
 	})
 	return j, err

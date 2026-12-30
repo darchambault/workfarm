@@ -260,7 +260,7 @@ func (c *Controller) StartWatcher(exe, root string, idle time.Duration) (bool, e
 	cmd.Stdout, cmd.Stderr = logf, logf
 	cmd.Dir = root
 	cmd.Env = append(os.Environ(), "WORKFARM_HOME="+filepath.Dir(c.Home))
-	detach(cmd)
+	Detach(cmd)
 	if err := cmd.Start(); err != nil {
 		return false, err
 	}

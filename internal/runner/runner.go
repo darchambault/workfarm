@@ -31,6 +31,7 @@ import (
 	"github.com/darchambault/workfarm/internal/sysinfo"
 	"github.com/darchambault/workfarm/internal/tooling"
 	"github.com/darchambault/workfarm/internal/version"
+	"github.com/darchambault/workfarm/internal/wgstatus"
 )
 
 // keepFor is how long an ended job's record and log stay.
@@ -102,6 +103,10 @@ func (r *Runner) path(id, name string) string { return filepath.Join(r.jobsDir()
 func (r *Runner) writeEnd(e dispatch.Report) error {
 	return fsutil.WriteJSON(r.path(e.JobID, "end.json"), e)
 }
+
+// ErrPath is where the runner in dir keeps the error output of a job that has
+// it apart (Spec.Split).
+func ErrPath(dir, id string) string { return LogPath(dir, id) + ".err" }
 
 // LogPath is where the runner in dir keeps a job's output.
 func LogPath(dir, id string) string { return filepath.Join(dir, "jobs", id, "log") }
@@ -197,7 +202,7 @@ func (r *Runner) start(j dispatch.Job) error {
 }
 
 func (r *Runner) launch(j dispatch.Job) (*process, *os.File, error) {
-	argv, err := r.argv(j)
+	argv, err := r.argv(j, r.gate())
 	if err != nil {
 		return nil, nil, err
 	}
@@ -213,10 +218,19 @@ func (r *Runner) launch(j dispatch.Job) (*process, *os.File, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	errf := logf
+	if j.Spec.Split {
+		if errf, err = os.OpenFile(ErrPath(r.dir, j.ID), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err != nil {
+			logf.Close()
+			return nil, nil, err
+		}
+		defer errf.Close() // the command has its own hold on it
+	}
 	cmd := exec.Command(name, argv[1:]...)
-	cmd.Dir, cmd.Stdout, cmd.Stderr = j.Spec.Dir, logf, logf
+	cmd.Dir, cmd.Stdout, cmd.Stderr = j.Spec.Dir, logf, errf
 	cmd.Env = append(env[:len(env):len(env)], "WORKFARM=1", "WORKFARM_LOCAL=1", "WORKFARM_JOB="+j.ID, "WORKFARM_ALLOW="+j.Spec.Allow)
 	procguard.Setup(cmd)
+	procguard.FixBatch(cmd)
 	if err := cmd.Start(); err != nil {
 		logf.Close()
 		return nil, nil, err
@@ -292,9 +306,18 @@ func (p *process) kill() error {
 	return p.cmd.Process.Kill()
 }
 
+// gate is the workgate to go through now. Once workfarm's stand-in is in its
+// place there is none: the stand-in would only send the job back here.
+func (r *Runner) gate() string {
+	if r.workgate == "" || wgstatus.StandIn(r.workgate) {
+		return ""
+	}
+	return r.workgate
+}
+
 // argv is the job's command, through workgate where that is still in use.
-func (r *Runner) argv(j dispatch.Job) ([]string, error) {
-	if r.workgate == "" || len(j.Spec.Claims) == 0 {
+func (r *Runner) argv(j dispatch.Job, workgate string) ([]string, error) {
+	if workgate == "" || len(j.Spec.Claims) == 0 {
 		return j.Spec.Command, nil
 	}
 	var names, flags []string
@@ -316,7 +339,7 @@ func (r *Runner) argv(j dispatch.Job) ([]string, error) {
 	if len(names) == 0 {
 		names = []string{"workfarm-" + j.ID} // workgate wants one
 	}
-	argv := []string{r.workgate, "run", strings.Join(names, ","), "--priority", strconv.Itoa(j.Spec.Priority)}
+	argv := []string{workgate, "run", strings.Join(names, ","), "--priority", strconv.Itoa(j.Spec.Priority)}
 	if j.Spec.Label != "" {
 		argv = append(argv, "--label", j.Spec.Label)
 	}

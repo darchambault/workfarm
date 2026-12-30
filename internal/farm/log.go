@@ -25,37 +25,22 @@ func (s *server) copyLog(ctx context.Context, j dispatch.Job, out io.Writer) err
 		}
 		return s.Controller.CopyLog(ctx, h, j.ID, out)
 	}
-	path := runner.LogPath(home.Runner(s.Root), j.ID)
-	var f *os.File
-	defer func() {
-		if f != nil {
-			f.Close()
-		}
-	}()
+	dir := home.Runner(s.Root)
+	logs := []*tail{{path: runner.LogPath(dir, j.ID), last: logTail}, {path: runner.ErrPath(dir, j.ID), last: logTail}}
+	defer logs[0].close()
+	defer logs[1].close()
 	for {
 		// The state first, so that what follows an end is all of the output.
 		now, err := s.d.Job(j.ID)
 		if err != nil {
 			return err
 		}
-		over := !now.State.Held() || now.Attempt != j.Attempt
-		if f == nil {
-			if f, err = os.Open(path); err != nil {
-				f = nil
-				if !errors.Is(err, os.ErrNotExist) {
-					return err
-				}
-			} else if in, err := f.Stat(); err == nil && in.Size() > logTail {
-				f.Seek(-logTail, io.SeekEnd)
-				fmt.Fprintf(out, "[workfarm] the last %d KB; `workfarm logs %s` has all of it\n", logTail>>10, j.ID)
-			}
-		}
-		if f != nil {
-			if _, err := io.Copy(out, f); err != nil {
+		for _, l := range logs {
+			if err := l.copy(out); err != nil {
 				return err
 			}
 		}
-		if over {
+		if !now.State.Held() || now.Attempt != j.Attempt {
 			return nil
 		}
 		select {
@@ -64,4 +49,37 @@ func (s *server) copyLog(ctx context.Context, j dispatch.Job, out io.Writer) err
 		case <-time.After(300 * time.Millisecond):
 		}
 	}
+}
+
+// tail reads a file that is still growing, and may not be there yet.
+type tail struct {
+	path string
+	last int64 // start this far from the end, if the file is longer
+	f    *os.File
+}
+
+func (t *tail) close() {
+	if t.f != nil {
+		t.f.Close()
+	}
+}
+
+// copy copies what is new to out.
+func (t *tail) copy(out io.Writer) error {
+	if t.f == nil {
+		f, err := os.Open(t.path)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		t.f = f
+		if in, err := f.Stat(); err == nil && t.last > 0 && in.Size() > t.last {
+			f.Seek(-t.last, io.SeekEnd)
+			fmt.Fprintf(out, "[workfarm] the last %d KB\n", t.last>>10)
+		}
+	}
+	_, err := io.Copy(out, t.f)
+	return err
 }

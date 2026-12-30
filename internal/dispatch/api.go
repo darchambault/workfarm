@@ -38,6 +38,8 @@ type API struct {
 	mu       sync.Mutex
 	keys     map[string]time.Time // one-time keys and when they expire
 	sessions map[string]time.Time
+	alive    map[string]time.Time // tied jobs and when their submitter was last heard
+	swept    time.Time
 }
 
 const (
@@ -51,6 +53,7 @@ const (
 const (
 	FromCommand   = "command"
 	FromDashboard = "dashboard"
+	FromItself    = "dispatcher"
 )
 
 type source struct {
@@ -64,7 +67,7 @@ func NewAPI(d *Dispatcher, token string) (*API, error) {
 		return nil, errors.New("the API token is too short")
 	}
 	a := &API{d: d, token: token, mux: http.NewServeMux(), now: time.Now,
-		keys: map[string]time.Time{}, sessions: map[string]time.Time{}}
+		keys: map[string]time.Time{}, sessions: map[string]time.Time{}, alive: map[string]time.Time{}}
 	a.mux.HandleFunc("GET /api/state", func(w http.ResponseWriter, r *http.Request) { reply(w, a.state()) })
 	a.mux.HandleFunc("GET /api/events", a.events)
 	a.mux.HandleFunc("GET /api/history", func(w http.ResponseWriter, r *http.Request) {
@@ -99,6 +102,12 @@ func NewAPI(d *Dispatcher, token string) (*API, error) {
 		return strconv.FormatBool(b.Paused), d.Pause(name, b.Paused)
 	}))
 	a.mux.HandleFunc("POST /api/key", a.newKey)
+	a.mux.HandleFunc("POST /api/jobs/{id}/alive", func(w http.ResponseWriter, r *http.Request) {
+		a.mu.Lock()
+		a.alive[r.PathValue("id")] = a.now()
+		a.mu.Unlock()
+		reply(w, map[string]bool{"ok": true})
+	})
 	return a, nil
 }
 
@@ -267,11 +276,53 @@ func (a *API) rerun(w http.ResponseWriter, r *http.Request) {
 		answer(w, nil, err)
 		return
 	}
+	old.Spec.Tied = false // nobody waits for this one
 	j, err := a.d.Submit(old.Spec)
 	if err == nil {
 		err = a.d.note(from(w), "rerun", old.ID, j.ID)
 	}
 	answer(w, public(j), err)
+}
+
+// Sweep cancels the tied jobs whose submitter has been silent for longer than
+// patience. Call it every few seconds.
+func (a *API) Sweep(patience time.Duration) error {
+	a.mu.Lock()
+	now := a.now()
+	if now.Sub(a.swept) > patience/2 {
+		// The dispatcher just started, or the machine slept: everyone was
+		// silent, and gets a new chance.
+		clear(a.alive)
+	}
+	a.swept = now
+	var gone []string
+	live := map[string]bool{}
+	for _, j := range a.d.Snapshot().Jobs {
+		if !j.Spec.Tied || j.CancelRequested {
+			continue
+		}
+		live[j.ID] = true
+		if at, ok := a.alive[j.ID]; !ok {
+			a.alive[j.ID] = now
+		} else if now.Sub(at) > patience {
+			gone = append(gone, j.ID)
+		}
+	}
+	for id := range a.alive {
+		if !live[id] {
+			delete(a.alive, id)
+		}
+	}
+	a.mu.Unlock()
+	for _, id := range gone {
+		if err := a.d.Cancel(id); err != nil && !errors.Is(err, ErrNoJob) {
+			return err
+		}
+		if err := a.d.note(FromItself, "cancel", id, "the command that queued it is gone"); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 type body struct {

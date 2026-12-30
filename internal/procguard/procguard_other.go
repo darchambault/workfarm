@@ -23,3 +23,6 @@ func (g *Guard) Close() {}
 // KillChildren ends the processes under the first one, which is left to end
 // by itself. It returns false if there were none, or this system cannot tell.
 func (g *Guard) KillChildren() bool { return false }
+
+// FixBatch does nothing: only Windows has batch files.
+func FixBatch(*exec.Cmd) {}

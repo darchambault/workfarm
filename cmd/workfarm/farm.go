@@ -197,7 +197,7 @@ func followDispatched(ctx context.Context, cl farm.Client, c *controller.Control
 		switch {
 		case local && !j.Started.IsZero():
 			tell(fmt.Sprintf("job %s runs on %s", id, j.Runner))
-			if j, err = cl.FollowLocal(ctx, j, os.Stdout); err != nil {
+			if j, err = cl.FollowLocal(ctx, j, os.Stdout, os.Stderr); err != nil {
 				return broken(err)
 			}
 			if !j.State.Ended() {
@@ -636,6 +636,10 @@ func logsLocal(cl farm.Client, j dispatch.Job) int {
 	}
 	defer f.Close()
 	io.Copy(os.Stdout, f)
+	if e, err := os.Open(cl.LocalErr(j.ID)); err == nil {
+		defer e.Close()
+		io.Copy(os.Stderr, e)
+	}
 	if !j.State.Ended() {
 		say("job %s has not ended; `workfarm attach %s` follows it", j.ID, shortID(j.ID))
 	}

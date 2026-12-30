@@ -40,6 +40,7 @@ import (
 	"github.com/darchambault/workfarm/internal/trust"
 	"github.com/darchambault/workfarm/internal/version"
 	"github.com/darchambault/workfarm/internal/wfpb"
+	"github.com/darchambault/workfarm/internal/wgstatus"
 	"github.com/darchambault/workfarm/internal/workcopy"
 )
 
@@ -653,6 +654,9 @@ func (d *Daemon) workgatePath() (string, error) {
 	p, err := exec.LookPath("workgate")
 	if err != nil {
 		return "", fmt.Errorf("workgate is not installed on this worker (not on PATH)")
+	}
+	if wgstatus.StandIn(p) {
+		return "", fmt.Errorf("workfarm has replaced workgate on this worker: send jobs through the dispatcher")
 	}
 	return p, nil
 }

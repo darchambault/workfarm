@@ -36,6 +36,9 @@ type Options struct {
 	Pace       dispatch.Pace // default: 1 s, and 15 s for a worker that is offline
 	// Rescan is how often newly paired workers are looked for; default 30 s.
 	Rescan time.Duration
+	// Patience is how long a tied job goes on without a sign of the command
+	// that submitted it; default 1 minute.
+	Patience time.Duration
 }
 
 type server struct {
@@ -56,6 +59,9 @@ func Serve(ctx context.Context, o Options) error {
 	}
 	if o.Rescan == 0 {
 		o.Rescan = 30 * time.Second
+	}
+	if o.Patience == 0 {
+		o.Patience = time.Minute
 	}
 	dir := home.Dispatcher(o.Root)
 	// The place comes first: two dispatchers on one queue would each give the
@@ -92,6 +98,18 @@ func Serve(ctx context.Context, o Options) error {
 		dispatch.Drive(ctx, d, o.Name, runner.Client{Dir: home.Runner(o.Root)}, local, o.Log.Printf)
 	})
 	wg.Go(func() { s.driveWorkers(ctx, &wg) })
+	wg.Go(func() {
+		for {
+			if err := api.Sweep(o.Patience); err != nil {
+				o.Log.Printf("canceling abandoned jobs: %v", err)
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(o.Patience / 10):
+			}
+		}
+	})
 	o.Log.Printf("the dispatcher is ready on %s", l.Addr())
 	return l.Serve(ctx, api)
 }
@@ -170,6 +188,18 @@ func (s *server) prepare(j dispatch.Spec) (dispatch.Spec, error) {
 	}
 	j.Allow, j.Runners, j.RuledOut = "", nil, nil
 	cfg, entry, root, err := listed(j.Dir, j.Command)
+	if j.Here {
+		// Not a matter for the project's workfarm.toml, not even a broken one.
+		if j.Pin != "" && j.Pin != s.Name {
+			return j, fmt.Errorf("this command runs on %s only", s.Name)
+		}
+		if j.Project = ""; root != "" {
+			j.Project = filepath.Base(root)
+		}
+		j.Runners = []string{s.Name}
+		j.RuledOut = []string{"every other machine: the command was given to run in its own folder"}
+		return j, nil
+	}
 	if err != nil {
 		return j, err
 	}
