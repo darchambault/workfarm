@@ -5,6 +5,7 @@ package procguard
 import (
 	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"unsafe"
 
@@ -17,6 +18,7 @@ import (
 // cleanup frees the resources.
 type Guard struct {
 	handle windows.Handle
+	pid    uint32
 	once   sync.Once
 }
 
@@ -51,7 +53,7 @@ func New(proc *os.Process) (*Guard, error) {
 		windows.CloseHandle(h)
 		return nil, err
 	}
-	return &Guard{handle: h}, nil
+	return &Guard{handle: h, pid: uint32(pid)}, nil
 }
 
 // Kill ends workgate and every process under it, the command included:
@@ -60,3 +62,39 @@ func (g *Guard) Kill() error { return windows.TerminateJobObject(g.handle, 1) }
 
 // Close releases the handle once workgate has exited.
 func (g *Guard) Close() { g.once.Do(func() { windows.CloseHandle(g.handle) }) }
+
+// KillChildren ends the processes under the first one, which is left to end
+// by itself. It returns false if there were none, or it could not tell.
+func (g *Guard) KillChildren() bool {
+	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return false
+	}
+	defer windows.CloseHandle(snap)
+	killed := false
+	e := windows.ProcessEntry32{Size: uint32(unsafe.Sizeof(windows.ProcessEntry32{}))}
+	for err = windows.Process32First(snap, &e); err == nil; err = windows.Process32Next(snap, &e) {
+		// The console host serves the first process too.
+		if e.ProcessID == g.pid || strings.EqualFold(windows.UTF16ToString(e.ExeFile[:]), "conhost.exe") {
+			continue
+		}
+		killed = g.killMember(e.ProcessID) || killed
+	}
+	return killed
+}
+
+// killMember ends a process if it belongs to the Job Object.
+func (g *Guard) killMember(pid uint32) bool {
+	p, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.PROCESS_TERMINATE, false, pid)
+	if err != nil {
+		return false
+	}
+	defer windows.CloseHandle(p)
+	var in int32
+	if ok, _, _ := isProcessInJob.Call(uintptr(p), uintptr(g.handle), uintptr(unsafe.Pointer(&in))); ok == 0 || in == 0 {
+		return false
+	}
+	return windows.TerminateProcess(p, 1) == nil
+}
+
+var isProcessInJob = windows.NewLazySystemDLL("kernel32.dll").NewProc("IsProcessInJob")

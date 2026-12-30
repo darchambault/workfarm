@@ -38,6 +38,9 @@ const keepFor = 30 * 24 * time.Hour
 
 const specsEvery = 5 * time.Second
 
+// gateGrace is how long workgate gets to end by itself after a cancel.
+const gateGrace = 5 * time.Second
+
 // Runner is this machine's runner.
 type Runner struct {
 	dir string // home.Runner
@@ -57,6 +60,7 @@ type process struct {
 	attempt  int
 	cmd      *exec.Cmd
 	guard    *procguard.Guard
+	argv     []string
 	canceled bool
 }
 
@@ -221,7 +225,7 @@ func (r *Runner) launch(j dispatch.Job) (*process, *os.File, error) {
 	if err != nil {
 		r.log.Printf("job %s: could not tie its processes to the runner: %v", j.ID, err)
 	}
-	return &process{attempt: j.Attempt, cmd: cmd, guard: guard}, logf, nil
+	return &process{attempt: j.Attempt, cmd: cmd, guard: guard, argv: argv}, logf, nil
 }
 
 func (r *Runner) wait(j dispatch.Job, p *process, logf *os.File) {
@@ -261,7 +265,27 @@ func (r *Runner) stop(id string) error {
 	if p == nil {
 		return nil
 	}
+	if p.canceled {
+		return nil
+	}
 	p.canceled = true
+	// Killed together with its command, workgate leaves its entry behind, and
+	// the next job waits a minute for it to go stale. So the command goes
+	// first, and workgate gets a moment to clear up.
+	if r.workgate != "" && len(p.argv) > 0 && p.argv[0] == r.workgate && p.guard != nil && p.guard.KillChildren() {
+		time.AfterFunc(gateGrace, func() {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			if r.live[id] == p {
+				p.kill()
+			}
+		})
+		return nil
+	}
+	return p.kill()
+}
+
+func (p *process) kill() error {
 	if p.guard != nil && p.guard.Kill() == nil {
 		return nil
 	}

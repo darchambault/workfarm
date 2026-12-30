@@ -90,7 +90,7 @@ async function refreshPast() {
   render();
 }
 
-let gone = "";
+let gone = null; // the live jobs at the last update; null: none seen yet
 function listen() {
   const es = new EventSource("/api/events");
   es.addEventListener("state", e => {
@@ -106,6 +106,7 @@ function listen() {
   });
   es.onerror = async () => {
     es.close();
+    gone = null;
     $("link").textContent = "The dispatcher does not answer. Trying again. Running jobs go on without it.";
     try { await call("GET", "/api/state"); } catch { /* it is down, or this page is signed out */ }
     if (!expired) setTimeout(listen, 2000);
