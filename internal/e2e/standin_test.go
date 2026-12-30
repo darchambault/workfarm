@@ -155,7 +155,9 @@ func TestFarmStartStop(t *testing.T) {
 			t.Fatalf("exit %d, want %q\n%s", code, want, out)
 		}
 	}
-	online := func(s dispatch.Snapshot) bool { return len(s.Runners) == 1 && s.Runners[0].Online && s.Runners[0].Specs != nil }
+	online := func(s dispatch.Snapshot) bool {
+		return len(s.Runners) == 1 && s.Runners[0].Online && s.Runners[0].Specs != nil
+	}
 	f.until("the runner is online", online)
 	if runtime.GOOS == "linux" {
 		out, err := exec.Command("pgrep", "-f", "^"+bin.workfarm+" dispatcher$").Output()
