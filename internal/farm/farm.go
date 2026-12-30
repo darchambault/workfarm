@@ -70,7 +70,7 @@ func Serve(ctx context.Context, o Options) error {
 	if err != nil {
 		return err
 	}
-	d, err := dispatch.Open(filepath.Join(dir, "queue.db"), nil)
+	d, err := dispatch.Open(filepath.Join(dir, "queue.db"))
 	if err != nil {
 		l.Close()
 		return err
@@ -221,6 +221,18 @@ func (s *server) prepare(j dispatch.Spec) (dispatch.Spec, error) {
 		if j.Pulls[i], err = project.CleanRel(strings.TrimSuffix(filepath.ToSlash(p), "/")); err != nil {
 			return j, fmt.Errorf("--pull: %w", err)
 		}
+	}
+	if entry.Pin != "" && j.Pin == "" {
+		if j.Pin, err = match(runners, entry.Pin); err != nil {
+			return j, fmt.Errorf("[[allow]] %q is pinned: %w", entry.Name, err)
+		}
+	}
+	if j.Size == "" {
+		j.Size = entry.Size
+	}
+	j.Cores, j.RAMGB, j.Rerun = entry.Cores, entry.RAMGB, entry.Rerun
+	if entry.Exclusive && !slices.ContainsFunc(j.Claims, func(c dispatch.Claim) bool { return c.Resource == dispatch.Everything }) {
+		j.Claims = append(j.Claims, dispatch.Claim{Resource: dispatch.Everything})
 	}
 	j.Dir, j.Allow, j.Project = root, entry.Name, filepath.Base(root)
 	if j.Label == "" {

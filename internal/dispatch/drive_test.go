@@ -65,7 +65,7 @@ func (m *fake) end(id string, s State) {
 func (m *fake) set(f func()) { m.mu.Lock(); f(); m.mu.Unlock() }
 
 func driven(t *testing.T, names ...string) (*Dispatcher, map[string]*fake) {
-	d, err := Open(filepath.Join(t.TempDir(), "q.db"), nil)
+	d, err := Open(filepath.Join(t.TempDir(), "q.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

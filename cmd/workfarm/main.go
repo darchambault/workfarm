@@ -29,6 +29,7 @@ import (
 	"github.com/darchambault/workfarm/internal/identity"
 	"github.com/darchambault/workfarm/internal/jobs"
 	"github.com/darchambault/workfarm/internal/launcher"
+	"github.com/darchambault/workfarm/internal/project"
 	"github.com/darchambault/workfarm/internal/store"
 	"github.com/darchambault/workfarm/internal/trust"
 	"github.com/darchambault/workfarm/internal/version"
@@ -78,6 +79,7 @@ With the dispatcher (one queue and one set of locks for every machine):
                                                    its work to the dispatcher, or take it away
   workfarm run [--host <machine>] [--resource <name>[,<name>...]]... [--tag <name>]...
                [--block-tag <name>]... [--block-all] [--priority <1-5>] [--label <text>]
+               [--size tiny|small|medium|large|very-large]
                [--detach] [--direct] -- <command> [args...]
                                                    queue a job; the dispatcher picks the machine.
                                                    A command workfarm.toml does not list runs
@@ -269,6 +271,7 @@ func cmdRun(args []string) int {
 	needs.register(fs)
 	priority := fs.Int("priority", 0, "1 (highest) to 5; the default is 3")
 	label := fs.String("label", "", "what to call the job in the queue")
+	size := fs.String("size", "", "how much work it is, for this run: "+strings.Join(project.Sizes, ", ")+" (default: the project's workfarm.toml, or earlier runs)")
 	direct := fs.Bool("direct", false, "do not use the dispatcher, even if it runs")
 	if err := fs.Parse(args); err != nil {
 		return exitUsage
@@ -295,14 +298,15 @@ func cmdRun(args []string) int {
 		}
 	}
 	if !*direct && cl.Running(ctx) {
-		s := dispatch.Spec{Command: command, Label: *label, Priority: *priority, Claims: needs.claims(), Pulls: pulls, Pin: *host}
+		s := dispatch.Spec{Command: command, Label: *label, Priority: *priority, Claims: needs.claims(), Pulls: pulls, Pin: *host,
+			Size: *size, SizeFirm: *size != ""}
 		if s.Pin == "auto" {
 			s.Pin = ""
 		}
 		return runDispatched(ctx, cl, c, s, *detach)
 	}
-	if len(needs.claims()) > 0 || *priority != 0 || *label != "" {
-		return fail(exitUsage, "--resource, --tag, --block-tag, --block-all, --priority and --label need the dispatcher: start it with `workfarm dispatcher`")
+	if len(needs.claims()) > 0 || *priority != 0 || *label != "" || *size != "" {
+		return fail(exitUsage, "--resource, --tag, --block-tag, --block-all, --priority, --label and --size need the dispatcher: start it with `workfarm dispatcher`")
 	}
 	if gateErr == nil {
 		c.LocalWorkgate = gate

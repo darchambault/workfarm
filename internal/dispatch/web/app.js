@@ -46,10 +46,21 @@ function waitsOn(j) {
     if (!r.online) return `${r.name} is offline`;
     if (r.paused && j.spec.pin !== r.name) return `${r.name} is paused`;
     const locks = state.locks.filter(l => l.runner === r.name && l.holders.length && l.waiters.includes(j.id));
+    const o = (j.plan || []).find(o => o.runner === r.name);
+    if (!locks.length && o && o.note) return `${o.note} on ${r.name}`;
     if (!locks.length) return `its turn on ${r.name}`;
     return locks.map(l => `${l.resource === "*" ? "the whole machine" : l.resource} (held by ${find(l.holders[0]) ? title(find(l.holders[0])) : short(l.holders[0])})`).join(", ") + ` on ${r.name}`;
   });
 }
+
+const minutes = m => m < 90 ? `${Math.max(1, Math.round(m))} min` : `${(m / 60).toFixed(1)} h`;
+
+// expected says how long a job should take, if there is anything to go by.
+const expected = j => j.expected && j.plan && !j.plan[0].rough ? minutes(j.expected) : "";
+
+// comparison lists what the dispatcher expects of each machine.
+const comparison = j => (j.plan || []).map(o => el("div", {},
+  `${o.runner}: ${minutes(o.minutes)}${o.start_in > 0 ? `, starting in ${minutes(o.start_in)}` : ""} (${o.basis})`));
 
 function outcome(j) {
   const [kind, word] = {
@@ -226,9 +237,9 @@ function render() {
 
   const running = state.jobs.filter(j => held(j) && shown(j)), waiting = state.jobs.filter(j => j.state === "waiting" && shown(j));
   $("h-running").textContent = `Running (${running.length})`;
-  $("running").replaceChildren(table(["Job", "Project", "Machine", "State", "Time", "Holds", ""], running.map(j => el("tr", {},
+  $("running").replaceChildren(table(["Job", "Project", "Machine", "State", "Time", "Expected", "Holds", ""], running.map(j => el("tr", {},
     td("wide", jobLink(j, "run")), td("", j.spec.project || ""), td("", j.runner), td("", outcome(j)),
-    td("num", j.started ? since(j.started) : ""), td("", claims(j).join(", ") || "nothing"), td("acts", cancelButton(j, "run")))), nothing("Nothing is running.")));
+    td("num", j.started ? since(j.started) : ""), td("num", expected(j)), td("", claims(j).join(", ") || "nothing"), td("acts", cancelButton(j, "run")))), nothing("Nothing is running.")));
 
   $("h-queue").textContent = `Queue (${waiting.length})`;
   const place = new Map(state.jobs.filter(j => j.state === "waiting").map((j, i) => [j.id, i + 1]));
@@ -280,6 +291,9 @@ function drawJob() {
   const row = (k, v) => { if (v && v.length !== 0) facts.push([k, v]); };
   row("Machine", j.runner);
   if (j.state === "waiting") row("Waits for", waitsOn(j).join("; "));
+  row(j.state === "waiting" ? "Expected now" : "Expected when it started", comparison(j));
+  row("Size", j.spec.size);
+  row("Needs", [j.spec.cores && `${j.spec.cores} cores`, j.spec.ram_gb && `${j.spec.ram_gb} GB of memory`].filter(Boolean).join(", "));
   row("Pinned to", j.spec.pin);
   row("Can run on", (j.spec.runners || []).join(", "));
   row("Cannot run on", (j.spec.ruled_out || []).join("; "));

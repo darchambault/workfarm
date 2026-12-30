@@ -97,7 +97,22 @@ type Allow struct {
 	Resources []string `toml:"resources"`
 	Requires  Requires `toml:"requires"`
 	MinRAMGB  int      `toml:"min_ram_gb"`
+	// For the dispatcher's choice. Size is a class from Sizes; Cores and RAMGB
+	// are what the job keeps busy.
+	Size  string `toml:"size"`
+	Cores int    `toml:"cores"`
+	RAMGB int    `toml:"ram_gb"`
+	// Pin is the one machine to run on, unless --host names another.
+	Pin string `toml:"pin"`
+	// Exclusive lets nothing else run there meanwhile.
+	Exclusive bool `toml:"exclusive"`
+	// Rerun runs the job again, once, if its machine loses it.
+	Rerun bool `toml:"rerun"`
 }
+
+// Sizes are the classes of work: under 2 minutes on the dispatcher's machine,
+// up to 10, up to 40, up to 120, and longer.
+var Sizes = []string{"tiny", "small", "medium", "large", "very-large"}
 
 var resourceName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
 
@@ -156,6 +171,15 @@ func (c *Config) validate() error {
 			if arg == "*" && j != len(a.Command)-1 {
 				return fmt.Errorf("[[allow]] %q: \"*\" may only end the command", a.Name)
 			}
+		}
+		if a.Size != "" && !slices.Contains(Sizes, a.Size) {
+			return fmt.Errorf("[[allow]] %q: unknown size %q (known: %s)", a.Name, a.Size, strings.Join(Sizes, ", "))
+		}
+		if a.Cores < 0 || a.RAMGB < 0 {
+			return fmt.Errorf("[[allow]] %q: cores and ram_gb cannot be negative", a.Name)
+		}
+		if a.Exclusive && a.Pin == "" {
+			return fmt.Errorf("[[allow]] %q: exclusive needs pin, the machine to run on", a.Name)
 		}
 		for _, r := range a.Resources {
 			if !resourceName.MatchString(r) {

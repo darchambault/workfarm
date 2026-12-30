@@ -196,7 +196,7 @@ func followDispatched(ctx context.Context, cl farm.Client, c *controller.Control
 		}
 		switch {
 		case local && !j.Started.IsZero():
-			tell(fmt.Sprintf("job %s runs on %s", id, j.Runner))
+			tell(runsOn(j))
 			if j, err = cl.FollowLocal(ctx, j, os.Stdout, os.Stderr); err != nil {
 				return broken(err)
 			}
@@ -206,7 +206,7 @@ func followDispatched(ctx context.Context, cl farm.Client, c *controller.Control
 			}
 		case !local && ranRemotely(j):
 			if !j.Started.IsZero() {
-				tell(fmt.Sprintf("job %s runs on %s", id, j.Runner))
+				tell(runsOn(j))
 			}
 			h, err := c.Hosts.Find(j.Runner)
 			if err != nil {
@@ -296,7 +296,9 @@ func waitsFor(s dispatch.Snapshot, j dispatch.Job) string {
 				held = append(held, fmt.Sprintf("%s (held by %s)", l.Resource, shortID(l.Holders[0])))
 			}
 		}
-		if len(held) == 0 {
+		if i := slices.IndexFunc(j.Plan, func(o dispatch.Option) bool { return o.Runner == r.Name && o.Note != "" }); len(held) == 0 && i >= 0 {
+			out = append(out, j.Plan[i].Note+" on "+r.Name)
+		} else if len(held) == 0 {
 			out = append(out, "its turn on "+r.Name)
 		} else {
 			out = append(out, strings.Join(held, ", ")+" on "+r.Name)
@@ -305,7 +307,20 @@ func waitsFor(s dispatch.Snapshot, j dispatch.Job) string {
 	if len(out) == 0 {
 		return ""
 	}
-	return "waiting for " + strings.Join(out, "; ")
+	text := "waiting for " + strings.Join(out, "; ")
+	if len(j.Plan) > 0 && !j.Plan[0].Rough {
+		text += " [best: " + dispatch.Describe(j.Plan[:1]) + "]"
+	}
+	return text
+}
+
+// runsOn says where a job runs, and why there if there was a choice.
+func runsOn(j dispatch.Job) string {
+	s := fmt.Sprintf("job %s runs on %s", j.ID, j.Runner)
+	if len(j.Plan) > 1 {
+		s += ": " + dispatch.Describe(j.Plan)
+	}
+	return s
 }
 
 func shortID(id string) string { return id[strings.LastIndexByte(id, '-')+1:] }
@@ -452,7 +467,11 @@ func printQueue(out io.Writer, s dispatch.Snapshot, old []dispatch.Job, now time
 		if j.CancelRequested {
 			word = "stopping on "
 		}
-		return fmt.Sprintf("%s%s, %s", word, j.Runner, now.Sub(j.Started).Round(time.Second))
+		s := fmt.Sprintf("%s%s, %s", word, j.Runner, now.Sub(j.Started).Round(time.Second))
+		if len(j.Plan) > 0 && !j.Plan[0].Rough {
+			s += fmt.Sprintf(" of about %.0f min", max(j.Expected, 1))
+		}
+		return s
 	}, s.Jobs)
 	section("WAITING", func(j dispatch.Job) bool { return j.State == dispatch.Waiting },
 		func(j dispatch.Job) string { return waitsFor(s, j) }, s.Jobs)

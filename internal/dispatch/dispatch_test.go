@@ -27,7 +27,7 @@ func newFarm(t *testing.T, runners ...string) *farm {
 
 func (f *farm) open() {
 	f.t.Helper()
-	d, err := Open(f.path, nil)
+	d, err := Open(f.path)
 	f.ok(err)
 	f.Dispatcher = d
 	f.t.Cleanup(func() { d.Close() })

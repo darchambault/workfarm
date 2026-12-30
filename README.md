@@ -57,7 +57,7 @@ A job is named by its id (`20261227-145838-6af71e`) or its last six characters. 
 
 ## One queue for every machine (in development)
 
-The dispatcher replaces workgate with one queue and one set of locks for this machine and every paired worker. It decides where and when each job runs; the machines only run what they are handed and report back. For now it takes the free machine with the fewest jobs, and jobs still go through workgate wherever it is installed, so programs that call `workgate` directly stay safe beside it.
+The dispatcher replaces workgate with one queue and one set of locks for this machine and every paired worker. It decides where and when each job runs; the machines only run what they are handed and report back. Jobs still go through workgate wherever it is installed, so programs that call `workgate` directly stay safe beside it.
 
 It is off until you start it, as two programs on your own machine, so that the dispatcher can be restarted while jobs run:
 
@@ -81,6 +81,32 @@ workfarm priority 6af71e 1
 workfarm pause illumia
 workfarm ui                                           # the same in a browser, live
 ```
+
+### How it chooses
+
+A job goes to the machine expected to finish it first: the wait for a place there, plus sending the files, plus the work divided by the machine's speed. If the faster machine is busy but will still be done sooner, the job waits for it. `workfarm run` prints the comparison, and the queue and the page show it while a job waits.
+
+- **Work** is the median time of the command's last successful runs, once there are three. Until then it is the job's size, on the dispatcher's machine: `tiny` (1 min), `small` (5), `medium` (20), `large` (60) or `very-large` (180). `--size` counts for one run, whatever earlier runs took. A job with neither starts wherever it is free, and never waits for a better machine.
+- **Speed** is measured from commands that ran on both machines. Until there is one, the number of cores decides.
+- **Room**: `cores` and `ram_gb` must fit beside the other jobs and what the machine is doing otherwise. A quarter of the dispatcher's own machine stays free for you. After 30 minutes a job no longer waits for other programs to finish, and one sent to a machine with `--host` never does. A job without `cores` never waits for room, but counts as slower on a busy machine.
+
+```toml
+[[allow]]
+name = "unity-nogpu"
+command = ["powershell", "-File", "tools/validate.ps1", "*"]
+size = "large"
+cores = 6
+ram_gb = 10
+rerun = true          # again, once, if its machine loses it
+
+[[allow]]
+name = "benchmark"
+command = ["powershell", "-File", "tools/bench.ps1"]
+pin = "aurora"        # always this machine, unless --host names another
+exclusive = true      # nothing else runs there meanwhile
+```
+
+workfarm before 0.7 refuses a `workfarm.toml` with these keys, so update every machine first.
 
 - A lock is released only when the machine says the job ended. A worker that drops off the network keeps its jobs and their locks until it is back.
 - If the dispatcher stops, running jobs go on and the queue is kept. Nothing new starts until it is back and each machine has said what it runs.

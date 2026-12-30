@@ -77,6 +77,13 @@ type Spec struct {
 	// Pin, when set, is the only runner that may take the job, even while
 	// that runner is paused.
 	Pin string `json:"pin,omitempty"`
+	// Size is a class from project.Sizes, or empty. SizeFirm makes it count
+	// more than earlier runs of the command.
+	Size     string `json:"size,omitempty"`
+	SizeFirm bool   `json:"size_firm,omitempty"`
+	// Cores and RAMGB are what the job keeps busy; 0 means it does not say.
+	Cores int `json:"cores,omitempty"`
+	RAMGB int `json:"ram_gb,omitempty"`
 	// Here runs the command exactly as given: on the dispatcher's machine, in
 	// Dir, with the named claims only, even if a project lists it.
 	Here bool `json:"here,omitempty"`
@@ -97,7 +104,12 @@ type Job struct {
 	// Runner holds the job's locks, or held them when it ended.
 	Runner string `json:"runner,omitempty"`
 	// Attempt counts hand-overs. A report about an earlier one is stale.
-	Attempt         int       `json:"attempt,omitempty"`
+	Attempt int `json:"attempt,omitempty"`
+	// Plan is how the machines compared: for a job with a machine, when it got
+	// it, that one first; for a waiting job, now, the best first. Expected is
+	// how many minutes the job should take where it is.
+	Plan            []Option  `json:"plan,omitempty"`
+	Expected        float64   `json:"expected,omitempty"`
 	CancelRequested bool      `json:"cancel_requested,omitempty"`
 	Reruns          int       `json:"reruns,omitempty"`
 	ExitCode        int       `json:"exit_code"`
@@ -184,15 +196,6 @@ type Snapshot struct {
 	Locks   []Lock   `json:"locks"`
 }
 
-// Chooser picks one of the runners a job could start on right now. names is
-// never empty and is sorted; held is how many jobs each runner holds.
-type Chooser func(j Job, names []string, held map[string]int) string
-
-// LeastBusy picks the runner holding the fewest jobs.
-func LeastBusy(_ Job, names []string, held map[string]int) string {
-	return slices.MinFunc(names, func(a, b string) int { return cmp.Compare(held[a], held[b]) })
-}
-
 var (
 	ErrNoJob    = errors.New("no such job")
 	ErrNoRunner = errors.New("no such runner")
@@ -204,29 +207,36 @@ var (
 type Dispatcher struct {
 	mu      sync.Mutex
 	store   *store
-	choose  Chooser
 	now     func() time.Time
 	jobs    map[string]*Job // live jobs only; ended ones are in the store
 	runners map[string]*Runner
 	seq     int64
-	changed chan struct{} // closed and replaced on every change
+	past    history
+	busy    map[string]float64  // CPU use in percent, smoothed
+	plans   map[string][]Option // what the last look at the queue expects, per waiting job
+	changed chan struct{}       // closed and replaced on every change
 }
 
 // Open loads the dispatcher's state from the database at path. Every runner
 // starts offline, so jobs that were running keep their locks and nothing new
 // starts until the runners connect.
-func Open(path string, choose Chooser) (*Dispatcher, error) {
+func Open(path string) (*Dispatcher, error) {
 	st, err := openStore(path)
 	if err != nil {
 		return nil, err
 	}
-	d := &Dispatcher{store: st, choose: choose, now: time.Now, changed: make(chan struct{})}
-	if d.choose == nil {
-		d.choose = LeastBusy
-	}
+	d := &Dispatcher{store: st, past: history{}, busy: map[string]float64{}, now: time.Now, changed: make(chan struct{})}
 	if d.jobs, d.runners, d.seq, err = st.load(); err != nil {
 		st.close()
 		return nil, err
+	}
+	old, err := st.history(historyRead)
+	if err != nil {
+		st.close()
+		return nil, err
+	}
+	for i := range slices.Backward(old) {
+		d.past.add(&old[i])
 	}
 	return d, nil
 }
@@ -300,6 +310,7 @@ func (d *Dispatcher) commit(e *edit) error {
 	for id, j := range e.jobs {
 		if j.State.Ended() {
 			delete(d.jobs, id)
+			d.past.add(j)
 		} else {
 			d.jobs[id] = j
 		}
@@ -340,44 +351,28 @@ func (d *Dispatcher) view(e *edit) (jobs []*Job, runners []*Runner) {
 // small jobs could keep one that needs several locks waiting forever.
 func (d *Dispatcher) place(e *edit) {
 	jobs, runners := d.view(e)
-	inWay := map[string][]*Job{} // per runner: holders, then waiters passed so far
-	held := map[string]int{}
+	p := d.planner(runners)
 	for _, j := range jobs {
 		if j.State.Held() {
-			inWay[j.Runner] = append(inWay[j.Runner], j)
-			held[j.Runner]++
+			p.holds(j)
 		}
 	}
+	d.plans = map[string][]Option{}
 	for _, w := range jobs {
 		if w.State != Waiting {
 			continue
 		}
-		var free []string
-		for _, r := range runners {
-			if !r.Online || !w.mayUse(r.Name) || r.Paused && w.Spec.Pin != r.Name {
-				continue
-			}
-			if !slices.ContainsFunc(inWay[r.Name], func(o *Job) bool { return conflict(w.Spec.Claims, o.Spec.Claims) }) {
-				free = append(free, r.Name)
-			}
-		}
-		if len(free) == 0 {
-			for _, r := range runners {
-				if w.mayUse(r.Name) && (!r.Paused || w.Spec.Pin == r.Name) {
-					inWay[r.Name] = append(inWay[r.Name], w)
-				}
-			}
+		options, start, waitFor := p.choose(w, runners)
+		if !start {
+			d.plans[w.ID] = options
+			p.reserve(w, runners, options, waitFor)
 			continue
 		}
-		name := d.choose(*w, free, maps.Clone(held))
-		if !slices.Contains(free, name) {
-			name = free[0]
-		}
 		j := e.job(d, w.ID)
-		j.State, j.Runner = Assigned, name
+		j.State, j.Runner = Assigned, options[0].Runner
+		j.Plan, j.Expected = options, options[0].Minutes
 		j.Attempt++
-		inWay[name] = append(inWay[name], j)
-		held[name]++
+		p.holds(j)
 	}
 }
 
@@ -391,6 +386,12 @@ func (d *Dispatcher) Submit(s Spec) (Job, error) {
 	}
 	if err := checkPriority(s.Priority); err != nil {
 		return Job{}, err
+	}
+	if err := checkSize(s.Size); err != nil {
+		return Job{}, err
+	}
+	if s.Cores < 0 || s.RAMGB < 0 {
+		return Job{}, errors.New("cores and ram_gb cannot be negative")
 	}
 	claims, err := normalizeClaims(s.Claims)
 	if err != nil {
@@ -514,7 +515,7 @@ func (d *Dispatcher) Undelivered(name, id string, attempt int, why string) error
 		if j.CancelRequested {
 			d.end(j, Canceled, 0, "canceled before it started")
 		} else {
-			j.State, j.Runner = Waiting, ""
+			j.State, j.Runner, j.Plan, j.Expected = Waiting, "", nil, 0
 		}
 	}
 	return d.commit(e)
@@ -528,12 +529,13 @@ func (d *Dispatcher) Machine(name string, s Specs, l Load) error {
 	if cur == nil {
 		return fmt.Errorf("%w: %s", ErrNoRunner, name)
 	}
+	d.observe(name, l)
 	if cur.Specs != nil && reflect.DeepEqual(*cur.Specs, s) {
 		c := *cur
 		c.Load = &l
 		d.runners[name] = &c
 		d.signal()
-		return nil
+		return d.commit(d.begin()) // time has passed: a job may start by now
 	}
 	e := d.begin()
 	r := e.runner(d, name)
@@ -697,7 +699,11 @@ func (d *Dispatcher) Snapshot() Snapshot {
 		s.Locks = append(s.Locks, locksOn(r.Name, jobs)...)
 	}
 	for _, j := range jobs {
-		s.Jobs = append(s.Jobs, *j)
+		c := *j
+		if c.State == Waiting {
+			c.Plan = d.plans[c.ID]
+		}
+		s.Jobs = append(s.Jobs, c)
 	}
 	return s
 }

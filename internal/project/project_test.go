@@ -84,3 +84,19 @@ func TestCleanRel(t *testing.T) {
 		}
 	}
 }
+
+func TestPlacementKeys(t *testing.T) {
+	const head = "[[allow]]\nname = \"a\"\ncommand = [\"x\"]\n"
+	c, err := Parse("t", []byte(head+"size = \"very-large\"\ncores = 6\nram_gb = 10\npin = \"aurora\"\nexclusive = true\nrerun = true\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a := c.Allow[0]; a.Size != "very-large" || a.Cores != 6 || a.RAMGB != 10 || a.Pin != "aurora" || !a.Exclusive || !a.Rerun {
+		t.Errorf("%+v", a)
+	}
+	for _, bad := range []string{`size = "huge"`, "cores = -1", "exclusive = true"} {
+		if _, err := Parse("t", []byte(head+bad)); err == nil {
+			t.Errorf("%s was accepted", bad)
+		}
+	}
+}
