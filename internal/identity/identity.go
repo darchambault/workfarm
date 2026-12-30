@@ -21,6 +21,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/darchambault/workfarm/internal/fsutil"
 )
 
 // Identity is one side's certificate and key.
@@ -47,7 +49,8 @@ func LoadOrCreate(dir, name, commonName string) (*Identity, error) {
 }
 
 func create(crtPath, keyPath, commonName string) error {
-	if err := os.MkdirAll(filepath.Dir(crtPath), 0o700); err != nil {
+	// Whoever can read the key can act as this side.
+	if err := fsutil.PrivateDir(filepath.Dir(crtPath)); err != nil {
 		return err
 	}
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
