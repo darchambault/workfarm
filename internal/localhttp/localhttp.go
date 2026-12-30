@@ -53,7 +53,7 @@ type Listener struct {
 // port is the one to use if it is free, so that a page in a browser finds the
 // server again after a restart; 0 means any.
 func Listen(dir string, port int) (*Listener, error) {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := fsutil.PrivateDir(dir); err != nil {
 		return nil, err
 	}
 	unlock, ok, err := fsutil.TryLock(filepath.Join(dir, "lock"))
@@ -146,6 +146,9 @@ func (c Client) Shutdown(ctx context.Context) error {
 func (c Client) URL() (string, error) {
 	var ep endpoint
 	if err := fsutil.ReadJSON(endpointFile(c.Dir), &ep); err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			return "", err
+		}
 		return "", ErrNotRunning
 	}
 	return "http://" + ep.Addr, nil

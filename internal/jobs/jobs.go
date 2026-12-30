@@ -43,6 +43,7 @@ type Job struct {
 	WorkSlug       string    `json:"work_slug"`
 	WorkDir        string    `json:"work_dir"`
 	Resources      []string  `json:"resources"`
+	GateFlags      []string  `json:"gate_flags,omitempty"` // the claims workgate takes as flags
 	Pulls          []string  `json:"pulls,omitempty"`
 	Created        time.Time `json:"created"`
 	// Attempt is set for a job a dispatcher handed over.

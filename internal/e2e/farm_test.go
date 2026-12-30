@@ -173,6 +173,13 @@ func TestFarmRunsOnBothMachines(t *testing.T) {
 		t.Errorf("results did not come back: %v\n%s", ms, out)
 	}
 
+	// The worker's workgate holds what was named here too, but not this
+	// machine's own folder.
+	out, code = f.cli("run", "--host", "far", "--resource", "wf-extra", "--", bin.testjob, "0")
+	if code != 0 || strings.Count(out, "wf-extra") != 2 || strings.Contains(out, "testfarmrunsonbothmachines") {
+		t.Errorf("exit %d\n%s", code, out)
+	}
+
 	// Here: in the project folder itself, through workgate while it is in use.
 	out, code = f.cli("run", "--host", "local", "--", bin.testjob, "4", "touch=out/here.txt")
 	if code != 4 {

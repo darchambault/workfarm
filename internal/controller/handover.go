@@ -167,6 +167,12 @@ func (w *Worker) Start(ctx context.Context, j dispatch.Job) error {
 	}
 	req := &wfpb.SubmitRequest{Snapshot: snap, Command: j.Spec.Command, JobId: j.ID, Attempt: int32(j.Attempt),
 		Source: &wfpb.SourceIdentity{HostId: w.c.HostName, Path: root, Branch: src.Branch, Commit: src.Commit, Dirty: src.Dirty}}
+	here := cfg.LocalResource(root) // this machine's folder; the worker has its own copy
+	for _, c := range j.Spec.Claims {
+		if !strings.EqualFold(c.Resource, here) {
+			req.Claims = append(req.Claims, &wfpb.ResourceClaim{Resource: c.Resource, Shared: c.Shared})
+		}
+	}
 	for _, p := range j.Spec.Pulls {
 		req.Pulls = append(req.Pulls, strings.TrimSuffix(filepath.ToSlash(p), "/"))
 	}

@@ -5,10 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
-	"os"
 	"path/filepath"
 	"time"
 
+	"github.com/darchambault/workfarm/internal/fsutil"
 	_ "modernc.org/sqlite"
 )
 
@@ -41,12 +41,12 @@ CREATE TABLE IF NOT EXISTS changes (
 );`
 
 func openStore(path string) (*store, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := fsutil.PrivateDir(filepath.Dir(path)); err != nil {
 		return nil, err
 	}
 	u := url.URL{Scheme: "file", Opaque: (&url.URL{Path: filepath.ToSlash(path)}).EscapedPath()}
 	db, err := sql.Open("sqlite", u.String()+
-		"?_txlock=immediate&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)")
+		"?_txlock=immediate&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)&_pragma=secure_delete(ON)")
 	if err != nil {
 		return nil, err
 	}
@@ -97,7 +97,13 @@ func (s *store) save(jobs map[string]*Job, runners map[string]*Runner) error {
 		return err
 	}
 	defer tx.Rollback()
+	secrets := false
 	for _, j := range jobs {
+		if j.State.Ended() && j.Spec.Env != nil {
+			// It can hold secrets, and is not needed any more.
+			clean := *j
+			clean.Spec.Env, j, secrets = nil, &clean, true
+		}
 		rec, err := json.Marshal(j)
 		if err != nil {
 			return err
@@ -123,7 +129,13 @@ func (s *store) save(jobs map[string]*Job, runners map[string]*Runner) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil || !secrets {
+		return err
+	}
+	// The log still has the earlier record. If this fails, a later one or the
+	// end of the dispatcher does it.
+	s.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+	return nil
 }
 
 func (s *store) job(id string) (Job, error) {

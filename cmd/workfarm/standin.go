@@ -132,8 +132,10 @@ func standInRun(args []string) int {
 	defer stop()
 	cl := farm.Client{Root: root()}
 	gateSay("workfarm's dispatcher runs this now; `workfarm run` does the same")
-	if err := waitForDispatcher(ctx, cl, gateSay); err != nil {
+	if err := waitForDispatcher(ctx, cl, gateSay); ctx.Err() != nil {
 		return exitInterrupted
+	} else if err != nil {
+		return gateFail(exitInternal, "error: %v", err)
 	}
 	j, err := cl.Submit(ctx, s)
 	var refused *localhttp.Error
@@ -212,6 +214,9 @@ func standInRun(args []string) int {
 // Nothing runs without it: going around it would go around the locks.
 func waitForDispatcher(ctx context.Context, cl farm.Client, say func(string, ...any)) error {
 	for said := false; !cl.Running(ctx); said = true {
+		if _, err := (localhttp.Client{Dir: keptDir("dispatcher")}).URL(); errors.Is(err, os.ErrPermission) {
+			return fmt.Errorf("this account may not use the dispatcher: %w", err)
+		}
 		if !said {
 			say("waiting for workfarm's dispatcher, which is not running: `workfarm start` starts it")
 		}

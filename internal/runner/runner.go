@@ -69,6 +69,9 @@ type process struct {
 // ended with it, and are recorded as lost.
 func New(dir, workgate string, l *log.Logger) (*Runner, error) {
 	r := &Runner{dir: dir, workgate: workgate, log: l, live: map[string]*process{}}
+	if err := fsutil.PrivateDir(dir); err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(r.jobsDir(), 0o700); err != nil {
 		return nil, err
 	}
@@ -322,18 +325,12 @@ func (r *Runner) argv(j dispatch.Job, workgate string) ([]string, error) {
 	}
 	var names, flags []string
 	for _, c := range j.Spec.Claims {
-		tag, isTag := strings.CutPrefix(c.Resource, dispatch.TagPrefix)
-		switch {
-		case c.Resource == dispatch.Everything:
-			flags = append(flags, "--block-all")
-		case isTag && c.Shared:
-			flags = append(flags, "--tag", tag)
-		case isTag:
-			flags = append(flags, "--block-tag", tag)
-		case strings.HasPrefix(c.Resource, dispatch.FolderPrefix):
-			return nil, fmt.Errorf("workgate cannot hold %q", c.Resource)
-		default:
-			names = append(names, c.Resource)
+		name, more, err := wgstatus.Args(c.Resource, c.Shared)
+		if err != nil {
+			return nil, err
+		}
+		if flags = append(flags, more...); name != "" {
+			names = append(names, name)
 		}
 	}
 	if len(names) == 0 {

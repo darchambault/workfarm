@@ -218,6 +218,14 @@ message SubmitRequest {
   // a repeat of the same attempt as if it were the first.
   string job_id = 5;
   int32 attempt = 6;
+  // What else the dispatcher locked for the job, for the worker's workgate
+  // while it has one. A worker before 0.7 ignores it.
+  repeated ResourceClaim claims = 7;
+}
+
+message ResourceClaim {
+  string resource = 1;      // a name, "tag:<name>", or "*" for the whole machine
+  bool shared = 2;          // a tag held together with others
 }
 
 message SubmitResponse {

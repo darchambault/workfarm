@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -89,6 +90,7 @@ type Daemon struct {
 
 // proc is a job's live workgate process.
 type proc struct {
+	gated   bool // workgate is the first process
 	cmd     *exec.Cmd
 	guard   *procguard.Guard // nil if the Job Object could not be set up
 	ended   chan struct{}
@@ -104,6 +106,22 @@ func (p *proc) kill() error {
 	}
 	return p.cmd.Process.Kill()
 }
+
+// cancel ends the command first. Killed together with it, workgate leaves its
+// entry behind, and the next job waits a minute for that to go stale; this way
+// it gets a moment to clear up.
+func (p *proc) cancel() error {
+	if p.gated && p.guard != nil && p.guard.KillChildren() {
+		select {
+		case <-p.ended:
+			return nil
+		case <-time.After(gateGrace):
+		}
+	}
+	return p.kill()
+}
+
+const gateGrace = 5 * time.Second
 
 // New loads (or creates) the daemon's identity and folders.
 func New(cfg Config) (*Daemon, error) {
@@ -568,8 +586,22 @@ func (j *jobsSvc) Submit(ctx context.Context, req *wfpb.SubmitRequest) (*wfpb.Su
 		return nil, status.Errorf(codes.Unavailable, "the working copy %s is being removed by workfarm prune; run again in a moment", slug)
 	}
 	resources := append([]string{slug}, entry.Resources...)
-	if len(resources) > 4 && wg != "" {
-		return nil, status.Errorf(codes.InvalidArgument, "[[allow]] %q names too many resources (workgate takes up to 4 with the working copy)", entry.Name)
+	var gateFlags []string
+	tags := 0
+	for _, c := range req.Claims {
+		name, flags, err := wgstatus.Args(strings.ToLower(c.Resource), c.Shared)
+		if err != nil {
+			return nil, status.Errorf(codes.InvalidArgument, "%v", err)
+		}
+		if len(flags) == 2 {
+			tags++
+		}
+		if gateFlags = append(gateFlags, flags...); name != "" && !slices.ContainsFunc(resources, func(r string) bool { return strings.EqualFold(r, name) }) {
+			resources = append(resources, name)
+		}
+	}
+	if len(resources)+tags > 4 && wg != "" {
+		return nil, status.Errorf(codes.InvalidArgument, "the job needs too many resources: %s (workgate takes up to 4 with tags and the working copy)", strings.Join(append(resources, gateFlags...), ", "))
 	}
 	ctrl, _ := d.trust.Controller(cid)
 	job := &jobs.Job{
@@ -585,6 +617,7 @@ func (j *jobsSvc) Submit(ctx context.Context, req *wfpb.SubmitRequest) (*wfpb.Su
 		WorkSlug:       slug,
 		WorkDir:        filepath.Join(d.cfg.Home, "work", identity.Short(cid), slug),
 		Resources:      resources,
+		GateFlags:      gateFlags,
 		Pulls:          pulls,
 		Created:        time.Now().UTC(),
 		Attempt:        int(req.Attempt),
@@ -673,8 +706,8 @@ func (d *Daemon) start(job *jobs.Job, dir jobs.Dir, workgate string) error {
 	if job.Branch != "" {
 		label += ", " + job.Branch
 	}
-	args := []string{"run", strings.Join(job.Resources, ","), "--label", label, "--",
-		d.cfg.Exe, "exec", "--home", d.cfg.RootHome, job.ID}
+	args := append([]string{"run", strings.Join(job.Resources, ","), "--label", label}, job.GateFlags...)
+	args = append(args, "--", d.cfg.Exe, "exec", "--home", d.cfg.RootHome, job.ID)
 	cmd := exec.Command(workgate, args...)
 	if workgate == "" {
 		cmd = exec.Command(d.cfg.Exe, "exec", "--home", d.cfg.RootHome, job.ID)
@@ -691,7 +724,7 @@ func (d *Daemon) start(job *jobs.Job, dir jobs.Dir, workgate string) error {
 	if gerr != nil {
 		d.cfg.Log.Printf("job %s: could not tie workgate to the daemon's lifetime: %v", job.ID, gerr)
 	}
-	p := &proc{cmd: cmd, guard: guard, ended: make(chan struct{}), workDir: job.WorkDir}
+	p := &proc{gated: workgate != "", cmd: cmd, guard: guard, ended: make(chan struct{}), workDir: job.WorkDir}
 	d.mu.Lock()
 	d.running[job.ID] = p
 	d.mu.Unlock()
@@ -810,7 +843,7 @@ func (j *jobsSvc) Cancel(ctx context.Context, req *wfpb.CancelJobRequest) (*wfpb
 		return nil, status.Errorf(codes.Internal, "record the cancel: %v", err)
 	}
 	d.cfg.Log.Printf("job %s: canceled from %s", job.ID, by)
-	if err := p.kill(); err != nil {
+	if err := p.cancel(); err != nil {
 		d.cfg.Log.Printf("job %s: stop workgate: %v", job.ID, err)
 	}
 	select {

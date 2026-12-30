@@ -97,7 +97,7 @@ workfarm replace-workgate --undo  # only while the dispatcher's queue is empty
 
 This puts a stand-in in the place of the `workgate` program and keeps the real one beside it as `workgate-original`. The stand-in takes the same arguments and sends the work to the dispatcher, so scripts that call `workgate run` need no change: the command runs on this machine, in the same folder, with the resources it names; output, error output and exit code come back as before; and it is stopped when the script is interrupted, or within about a minute when the script is killed. If the dispatcher is not running, the stand-in waits for it. Two differences: the command gets no console input, and it runs under the runner, not under the script.
 
-The dispatcher answers only on this machine, to programs that can read its token in your data folder. `workfarm ui` opens the dashboard with a link that works once. The page can cancel, move and rerun jobs that were submitted, but it cannot start a new command; every change made by hand is recorded.
+The dispatcher answers only on this machine, to programs that can read its token in your data folder. It closes its folder and the runner's to every account but yours and administrators', so a sandbox that runs as another account cannot queue jobs. A job on this machine gets the environment of the terminal that queued it; that is stored until the job ends and then removed, so a job that you rerun from the page gets the runner's environment instead. `workfarm ui` opens the dashboard with a link that works once. The page can cancel, move and rerun jobs that were submitted, but it cannot start a new command; every change made by hand is recorded.
 
 ## Commands
 
