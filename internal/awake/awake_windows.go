@@ -2,6 +2,7 @@ package awake
 
 import (
 	"runtime"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -31,8 +32,15 @@ const (
 	esSystemRequired = 0x00000001
 )
 
+// renewEvery is well below the shortest sleep timer Windows offers, a minute.
+const renewEvery = 30 * time.Second
+
 // SetThreadExecutionState with ES_CONTINUOUS applies to the calling thread
 // until that thread changes it or exits, so one locked thread owns it.
+//
+// Once a machine had been put to sleep by hand and woken, Windows went on
+// listing that request and yet slept when idle. So the thread also makes the
+// request again, and restarts the idle timer itself, for as long as it is on.
 func set(on bool) {
 	if requests == nil {
 		requests = make(chan bool)
@@ -40,12 +48,23 @@ func set(on bool) {
 		go func() {
 			runtime.LockOSThread()
 			close(ready)
-			for on := range requests {
-				flags := uintptr(esContinuous)
-				if on {
-					flags |= esSystemRequired
+			t := time.NewTicker(renewEvery)
+			defer t.Stop()
+			on := false
+			for {
+				select {
+				case on = <-requests:
+					if !on {
+						setThreadExecutionState.Call(esContinuous)
+						continue
+					}
+				case <-t.C:
+					if !on {
+						continue
+					}
 				}
-				setThreadExecutionState.Call(flags)
+				setThreadExecutionState.Call(esContinuous | esSystemRequired)
+				setThreadExecutionState.Call(esSystemRequired) // restarts the idle timer
 			}
 		}()
 		<-ready
