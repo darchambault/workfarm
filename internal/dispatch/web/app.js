@@ -19,13 +19,46 @@ function el(tag, props, ...kids) {
   return e;
 }
 
+// Icons are Lucide's (https://lucide.dev; see LICENSE-lucide): trash and folder.
+const icons = {
+  trash: ["M10 11v6", "M14 11v6", "M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6", "M3 6h18", "M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"],
+  folder: ["M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"],
+};
+function icon(name) {
+  const make = (tag, attrs) => { const e = document.createElementNS("http://www.w3.org/2000/svg", tag); for (const k in attrs) e.setAttribute(k, attrs[k]); return e; };
+  const svg = make("svg", { class: "icon", viewBox: "0 0 24 24", "aria-hidden": "true" });
+  svg.append(...icons[name].map(d => make("path", { d })));
+  return svg;
+}
+
 // ---- words -----------------------------------------------------------------
 
 const short = id => id.slice(id.lastIndexOf("-") + 1);
 const held = j => j.state === "assigned" || j.state === "running";
 const over = j => j.state !== "waiting" && !held(j);
 const title = j => j.spec.label || j.spec.command.join(" ");
-const claims = j => (j.spec.claims || []).map(c => c.resource === "*" ? "the whole machine" : c.resource + (c.shared ? " (shared)" : ""));
+const lockName = l => l === "*" ? "the whole machine" : l;
+const claims = j => (j.spec.claims || []).map(c => lockName(c.resource) + (c.shared ? " (shared)" : ""));
+const wantsAll = j => (j.spec.claims || []).some(c => c.resource === "*");
+
+// hue picks one of the seven tag colors by name alone, so a lock has the same
+// color in every table and on every visit. Two locks can share one.
+function hue(name) {
+  let h = 2166136261;
+  for (const c of name) h = Math.imul(h ^ c.codePointAt(0), 16777619);
+  return "hue" + ((h ^ h >>> 15) >>> 0) % 7;
+}
+
+// lockTag shows a lock. A folder is cut to its last two parts; the whole path
+// is in the tooltip.
+function lockTag(l, shared) {
+  const full = lockName(l) + (shared ? " (shared)" : "");
+  if (l === "*") return el("span", { class: "tag all" }, "whole machine");
+  if (l.startsWith("folder:")) return el("span", { class: "tag", title: full }, icon("folder"), l.slice(7).split(/[\\/]/).filter(Boolean).slice(-2).join("/"));
+  return el("span", { class: "tag " + hue(l), title: full }, full);
+}
+const holds = j => (j.spec.claims || []).length ? el("div", { class: "tags" }, j.spec.claims.map(c => lockTag(c.resource, c.shared))) : el("span", { class: "dim" }, "nothing");
+const machineName = name => el("span", { class: "on m" + Math.max(0, state.runners.findIndex(r => r.name === name)) % 4 }, name);
 const gb = mb => (mb / 1024).toFixed(1) + " GB";
 const find = id => (state ? state.jobs : []).concat(ended).find(j => j.id === id);
 const usable = (r, j) => j.spec.pin ? j.spec.pin === r.name : !(j.spec.runners || []).length || j.spec.runners.includes(r.name);
@@ -46,10 +79,17 @@ function waitsOn(j) {
     if (!r.online) return `${r.name} is offline`;
     if (r.paused && j.spec.pin !== r.name) return `${r.name} is paused`;
     const locks = state.locks.filter(l => l.runner === r.name && l.holders.length && l.waiters.includes(j.id));
+    if (!locks.length) {
+      // Running alone is no lock that somebody holds, so say it in words.
+      const here = state.jobs.filter(o => held(o) && o.runner === r.name);
+      const alone = here.find(wantsAll) || state.jobs.slice(0, state.jobs.indexOf(j)).find(o => o.state === "waiting" && usable(r, o) && wantsAll(o));
+      if (wantsAll(j) && here.length) return `${r.name} to itself (${here.length} running there)`;
+      if (alone) return `${title(alone)}, which ${held(alone) ? "has" : "wants"} ${r.name} to itself`;
+    }
     const o = (j.plan || []).find(o => o.runner === r.name);
     if (!locks.length && o && o.note) return `${o.note} on ${r.name}`;
     if (!locks.length) return `its turn on ${r.name}`;
-    return locks.map(l => `${l.resource === "*" ? "the whole machine" : l.resource} (held by ${find(l.holders[0]) ? title(find(l.holders[0])) : short(l.holders[0])})`).join(", ") + ` on ${r.name}`;
+    return locks.map(l => `${lockName(l.resource)} (held by ${find(l.holders[0]) ? title(find(l.holders[0])) : short(l.holders[0])})`).join(", ") + ` on ${r.name}`;
   });
 }
 
@@ -127,13 +167,17 @@ function listen() {
 // ---- controls ----------------------------------------------------------------
 
 // confirmed is a button that asks for a second press.
-function confirmed(key, label, sure, run) {
-  const b = el("button", { type: "button", class: "danger", data: { key } }, label);
+// With an icon, the label is only its name.
+function confirmed(key, label, sure, run, pic) {
+  const face = () => pic ? icon(pic) : label;
+  const b = el("button", { type: "button", class: "danger" + (pic ? " pic" : ""), data: { key }, title: pic ? label : "" }, face());
+  const name = pic ? t => b.setAttribute("aria-label", t) : () => {};
+  name(label);
   let timer;
   b.addEventListener("click", () => {
     if (b.classList.contains("armed")) { clearTimeout(timer); b.classList.remove("armed"); b.disabled = true; run(); return; }
-    b.classList.add("armed"); b.textContent = sure;
-    timer = setTimeout(() => { b.classList.remove("armed"); b.textContent = label; render(); }, 4000);
+    b.classList.add("armed"); b.textContent = sure; name(sure);
+    timer = setTimeout(() => { b.classList.remove("armed"); b.replaceChildren(face()); name(label); render(); }, 4000);
   });
   return b;
 }
@@ -157,7 +201,7 @@ function priorityMenu(j, where) {
 
 const cancelButton = (j, where) => j.cancel_requested
   ? el("button", { type: "button", disabled: true }, "Stopping")
-  : confirmed(`${where}-cancel-${j.id}`, "Cancel", "Really cancel?", () => jobAct(j, "cancel"));
+  : confirmed(`${where}-cancel-${j.id}`, "Cancel", "Really cancel?", () => jobAct(j, "cancel"), "trash");
 
 const jobLink = (j, where) => el("button", { type: "button", class: "linklike", data: { key: `${where}-open-${j.id}` }, onclick: () => show(j.id) }, title(j));
 const idLink = (id, where) => el("button", { type: "button", class: "linklike", data: { key: `${where}-id-${id}` }, onclick: () => show(id) },
@@ -187,7 +231,7 @@ function options(id, all, values) {
   if (document.activeElement === s) return;
   const key = id.slice(2), list = [...new Set(values)].filter(Boolean).sort();
   if (filters[key] && !list.includes(filters[key])) list.push(filters[key]);
-  s.replaceChildren(el("option", { value: "" }, all), ...list.map(v => el("option", { value: v }, v === "*" ? "the whole machine" : v)));
+  s.replaceChildren(el("option", { value: "" }, all), ...list.map(v => el("option", { value: v }, lockName(v))));
   s.value = filters[key];
 }
 
@@ -203,7 +247,7 @@ function machine(r) {
   const [kind, word] = !r.online ? ["bad", "offline"] : r.paused ? ["warn", "paused"] : ["good", "online"];
   const unity = Object.keys(s && s.unity || {});
   return el("article", { class: "machine" },
-    el("div", { class: "top" }, el("h3", {}, r.name), el("span", { class: "state " + kind }, !r.online && r.paused ? "offline, paused" : word),
+    el("div", { class: "top" }, el("h3", {}, machineName(r.name)), el("span", { class: "state " + kind }, !r.online && r.paused ? "offline, paused" : word),
       el("button", { type: "button", data: { key: "pause-" + r.name },
         title: r.paused ? "Give it jobs again" : "Give it no new jobs, except ones pinned to it",
         onclick: () => act(`/api/runners/${encodeURIComponent(r.name)}/pause`, { paused: !r.paused }) }, r.paused ? "Resume" : "Pause")),
@@ -238,26 +282,26 @@ function render() {
   const running = state.jobs.filter(j => held(j) && shown(j)), waiting = state.jobs.filter(j => j.state === "waiting" && shown(j));
   $("h-running").textContent = `Running (${running.length})`;
   $("running").replaceChildren(table(["Job", "Project", "Machine", "State", "Time", "Expected", "Holds", ""], running.map(j => el("tr", {},
-    td("wide", jobLink(j, "run")), td("", j.spec.project || ""), td("", j.runner), td("", outcome(j)),
-    td("num", j.started ? since(j.started) : ""), td("num", expected(j)), td("", claims(j).join(", ") || "nothing"), td("acts", cancelButton(j, "run")))), nothing("Nothing is running.")));
+    td("wide", jobLink(j, "run")), td("", j.spec.project || ""), td("", machineName(j.runner)), td("", outcome(j)),
+    td("num", j.started ? since(j.started) : ""), td("num", expected(j)), td("", holds(j)), td("acts", cancelButton(j, "run")))), nothing("Nothing is running.")));
 
   $("h-queue").textContent = `Queue (${waiting.length})`;
   const place = new Map(state.jobs.filter(j => j.state === "waiting").map((j, i) => [j.id, i + 1]));
-  $("queue").replaceChildren(table(["Place", "Job", "Project", "Waits for", "Queued", "Machine", "Priority", ""], waiting.map(j => el("tr", {},
+  $("queue").replaceChildren(table(["Place", "Job", "Project", "Waits for", "Holds", "Queued", "Machine", "Priority", ""], waiting.map(j => el("tr", {},
     td("num", place.get(j.id)), td("wide", jobLink(j, "queue")), td("", j.spec.project || ""),
-    td("wide", waitsOn(j).map(w => el("div", {}, w))), td("num", since(j.created)),
+    td("wide", waitsOn(j).map(w => el("div", {}, w))), td("", holds(j)), td("num", since(j.created)),
     td("", pinMenu(j, "queue")), td("", priorityMenu(j, "queue")), td("acts", cancelButton(j, "queue")))), nothing("Nothing is waiting.")));
 
   const ids = new Set(state.jobs.filter(shown).map(j => j.id));
   const locks = state.locks.filter(l => (!filters.machine || l.runner === filters.machine) && (!filters.lock || l.resource === filters.lock) &&
     (!on || [...l.holders, ...l.waiters].some(id => ids.has(id))));
   $("locks").replaceChildren(table(["Machine", "Lock", "Held by", "Waited for by"], locks.map((l, i) => el("tr", {},
-    td("", l.runner), td("", l.resource === "*" ? "the whole machine" : l.resource),
+    td("", machineName(l.runner)), td("", lockTag(l.resource)),
     td("", l.holders.length ? l.holders.map(id => el("div", {}, idLink(id, "held" + i))) : el("span", { class: "dim" }, "nobody")),
     td("", l.waiters.length ? l.waiters.map(id => el("div", {}, idLink(id, "wait" + i))) : el("span", { class: "dim" }, "nobody")))), nothing("No lock is held or waited for.")));
 
   $("ended").replaceChildren(table(["Job", "Project", "Result", "Machine", "Took", "Ended", ""], ended.filter(shown).slice(0, 50).map(j => el("tr", {},
-    td("wide", jobLink(j, "end")), td("", j.spec.project || ""), td("", outcome(j)), td("", j.runner || ""),
+    td("wide", jobLink(j, "end")), td("", j.spec.project || ""), td("", outcome(j)), td("", j.runner ? machineName(j.runner) : ""),
     td("num", j.started ? lasted(new Date(j.ended) - new Date(j.started)) : ""), td("num", clock(j.ended)),
     td("acts", confirmed("end-rerun-" + j.id, "Run again", "Really run it?", () => jobAct(j, "rerun"))))), nothing("No job has ended yet.")));
 
@@ -300,7 +344,7 @@ function drawJob() {
   row("Command", el("code", {}, j.spec.command.join(" ")));
   row("Folder", j.spec.dir);
   row("Project", j.spec.project);
-  row("Locks", claims(j).join(", "));
+  row("Locks", (j.spec.claims || []).length ? holds(j) : "");
   row("Queued", clock(j.created));
   if (j.started) row(over(j) ? "Ran for" : "Running for", over(j) ? lasted(new Date(j.ended) - new Date(j.started)) : since(j.started));
   if (j.attempt > 1) row("Attempt", String(j.attempt));
