@@ -118,7 +118,7 @@ Once every machine is on the dispatcher, workgate itself can go:
 
 ```sh
 workfarm replace-workgate         # only while workgate's queue is empty
-workfarm replace-workgate --undo  # only while the dispatcher's queue is empty
+workfarm replace-workgate --undo  # only while no job runs here or waits
 ```
 
 This puts a stand-in in the place of the `workgate` program and keeps the real one beside it as `workgate-original`. The stand-in takes the same arguments and sends the work to the dispatcher, so scripts that call `workgate run` need no change: the command runs on this machine, in the same folder, with the resources it names; output, error output and exit code come back as before; and it is stopped when the script is interrupted, or within about a minute when the script is killed. If the dispatcher is not running, the stand-in waits for it. Two differences: the command gets no console input, and it runs under the runner, not under the script.

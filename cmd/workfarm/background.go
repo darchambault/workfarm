@@ -211,6 +211,19 @@ func gateIdle(gate string) error {
 	return nil
 }
 
+// mayLockHere counts the live jobs that hold locks on this machine or may
+// still get them. A job that another machine has holds its locks there.
+func mayLockHere(runners []dispatch.Runner, jobs []dispatch.Job) int {
+	n := 0
+	for _, j := range jobs {
+		elsewhere := slices.ContainsFunc(runners, func(r dispatch.Runner) bool { return r.Name == j.Runner && !r.Local })
+		if j.State == dispatch.Waiting || !elsewhere {
+			n++
+		}
+	}
+	return n
+}
+
 func cmdReplaceWorkgate(args []string) int {
 	fs := newFlags("replace-workgate")
 	undo := fs.Bool("undo", false, "bring the real workgate back")
@@ -240,8 +253,8 @@ func cmdReplaceWorkgate(args []string) int {
 		if err != nil {
 			return fail(1, "the dispatcher must answer, to be sure that nothing runs: %v", err)
 		}
-		if n := len(s.Jobs); n > 0 {
-			return fail(1, "the dispatcher still has %d job(s): try again when its queue is empty", n)
+		if n := mayLockHere(s.Runners, s.Jobs); n > 0 {
+			return fail(1, "the dispatcher still has %d job(s) that run here or wait: try again when they are done", n)
 		}
 		if _, err := os.Stat(aside); err != nil {
 			return fail(1, "the real workgate is not at %s", aside)
