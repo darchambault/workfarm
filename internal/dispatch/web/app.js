@@ -151,7 +151,7 @@ function listen() {
     const left = ids !== gone;
     gone = ids;
     state = next;
-    $("link").textContent = "Live";
+    $("link").replaceChildren(el("span", { class: "state good" }, "live"));
     render();
     if (left) refreshPast().catch(() => {});
   });
